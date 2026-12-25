@@ -1,6 +1,8 @@
 package com.mbazed.budgify
 
 import androidx.room.*
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.flow.Flow
 import java.time.LocalDate
 import java.util.UUID
@@ -16,17 +18,317 @@ data class Entry(
     val created: Long = System.currentTimeMillis()
 )
 
+@Entity(tableName = "pending_changes")
+data class PendingChange(
+    @PrimaryKey val entryId: String,
+    val changeId: String = UUID.randomUUID().toString(),
+    val deleted: Boolean
+)
+
+@Entity(tableName = "sms_receipts")
+data class SmsReceipt(
+    @PrimaryKey val sourceId: String,
+    val needsReview: Boolean,
+    val sender: String,
+    val receivedAt: Long,
+    val reason: String? = null
+)
+
+@Entity(tableName = "cloud_versions")
+data class CloudVersion(@PrimaryKey val id: String, val revision: Long)
+
 @Dao
-interface Ledger {
+abstract class Ledger {
+    @Transaction
+    open suspend fun addMailIfAbsent(entry: Entry, receipt: SmsReceipt? = null) {
+        if (receipt != null && claimSms(receipt) == -1L) return
+        if (find(entry.id) == null && version(entry.id) == null && pending().none { it.entryId == entry.id }) save(entry)
+    }
+
+    @Transaction
+    open suspend fun reconcileFxStatementEntry(
+        entry: Entry,
+        statementReceipt: SmsReceipt,
+        matchedSmsReviewIds: List<String>
+    ) {
+        if (claimSms(statementReceipt) == -1L) return
+        if (find(entry.id) == null && version(entry.id) == null && pending().none { it.entryId == entry.id }) {
+            save(entry)
+        }
+        if (matchedSmsReviewIds.isNotEmpty()) {
+            dismissSmsReviews(matchedSmsReviewIds)
+        }
+    }
+    @Query("SELECT revision FROM cloud_versions WHERE id = :id")
+    abstract suspend fun version(id: String): Long?
+    @Upsert abstract suspend fun recordVersion(version: CloudVersion)
+    @Transaction
+    open suspend fun uploaded(change: PendingChange, revision: Long) {
+        recordVersion(CloudVersion(change.entryId, revision))
+        acknowledge(change.entryId, change.changeId)
+    }
     @Query("SELECT * FROM entries ORDER BY day DESC, created DESC")
-    fun observe(): Flow<List<Entry>>
-    @Upsert suspend fun save(entry: Entry)
-    @Delete suspend fun remove(entry: Entry)
+    abstract fun observe(): Flow<List<Entry>>
+    @Query("SELECT * FROM entries ORDER BY day DESC, created DESC")
+    abstract suspend fun allEntries(): List<Entry>
+    @Query("SELECT * FROM pending_changes ORDER BY entryId")
+    abstract suspend fun pending(): List<PendingChange>
+    @Query("SELECT * FROM entries WHERE id = :id")
+    abstract suspend fun find(id: String): Entry?
+    @Query("SELECT * FROM entries WHERE kind = 'Expense' AND category = 'Other'")
+    abstract suspend fun uncategorizedExpenses(): List<Entry>
+    @Query("DELETE FROM pending_changes WHERE entryId = :id AND changeId = :changeId")
+    abstract suspend fun acknowledge(id: String, changeId: String)
+
+    @Transaction
+    open suspend fun autoCategorizeOtherExpenses(): Int {
+        var updated = 0
+        val genericBankPlaceholder = Regex("""^[A-Z0-9]{3,10}\s+(?:UPI|debit|credit)$""", RegexOption.IGNORE_CASE)
+        for (entry in uncategorizedExpenses()) {
+            val isGeneric = genericBankPlaceholder.matches(entry.name.trim())
+            val nextName = if (isGeneric) entry.name else cleanMerchantDisplayName(entry.name).ifBlank { entry.name }
+            val nextCategory = inferExpenseCategory(nextName)
+            if (nextCategory != entry.category || nextName != entry.name) {
+                save(entry.copy(name = nextName, category = nextCategory))
+                updated++
+            }
+        }
+        return updated
+    }
+
+    /**
+     * Automatically reconciles:
+     * 1) Credit card bill payments & duplicate card-side receipt confirmations -> single Transfer entry.
+     * 2) Outgoing OneCard / CRED / SBI Card Bill / ICICI BIL*INFT*Fxx payments (>= ₹100) -> Transfer.
+     * 3) Self-transfers between the owner's own accounts (dynamically learned from exact-name/amount
+     *    opposite-direction pairs within ±1 day, zero hardcoded personal names) -> single Transfer entry.
+     */
+    @Transaction
+    open suspend fun reconcileTransfersAndDuplicates(): Int {
+        val all = allEntries().toMutableList()
+        val removedIds = hashSetOf<String>()
+        var changed = 0
+
+        fun parseDay(entry: Entry) = runCatching { java.time.LocalDate.parse(entry.day) }.getOrNull()
+        fun daysApart(a: Entry, b: Entry): Long {
+            val da = parseDay(a) ?: return 999L
+            val db = parseDay(b) ?: return 999L
+            return kotlin.math.abs(java.time.temporal.ChronoUnit.DAYS.between(da, db))
+        }
+        val genericUpiPlaceholder = Regex("""^[A-Z0-9]{3,10}\s+(?:UPI|debit|credit)$""", RegexOption.IGNORE_CASE)
+        val cardConfirmName = Regex("""^(?:SBICRD|ICICIT|AXISBK|BOBONE|HDFCBK|KOTAKB|ONECARD)\s+(?:card\s+payment|UPI)$""", RegexOption.IGNORE_CASE)
+        val cardBillOutgoingName = Regex("""^(?:SBI\s+Card\s+Bill|CRED|OneCard|Card\s+Bill\s+Payment|Flp\d+|Fky\d+|Fkp\d+)$""", RegexOption.IGNORE_CASE)
+        val selfExcludedMerchants = Regex("""\b(?:uber|amazon|flipkart|zomato|swiggy|blinkit|bigbasket|ikea|nykaa|pothys|bookmyshow|cinepolis|pvr|railways|irctc|easemytrip|abhibus|google|adobe|apple|refund)\b""", RegexOption.IGNORE_CASE)
+        val normalizedToken = { s: String -> s.lowercase().replace(Regex("""[^a-z]"""), "") }
+
+        // Step A: Reclassify obvious outgoing credit card bill payments (>= ₹100) to Transfer
+        for (i in all.indices) {
+            val e = all[i]
+            if (e.id in removedIds) continue
+            if (e.kind == "Expense" && e.paise >= 10_000L && cardBillOutgoingName.matches(e.name.trim())) {
+                val cleanName = if (Regex("""^(?:Flp|Fky|Fkp)\d+$""", RegexOption.IGNORE_CASE).matches(e.name.trim())) {
+                    "Card Bill Payment"
+                } else e.name
+                val updated = e.copy(name = cleanName, kind = "Transfer", category = "Transfer")
+                save(updated)
+                all[i] = updated
+                changed++
+            }
+        }
+
+        // Step B: Deduplicate card-side receipt confirmations matching a bank-side bill payment Transfer (same paise, <= 2 days)
+        val billTransfers = all.filter { it.id !in removedIds && it.kind == "Transfer" && cardBillOutgoingName.matches(it.name.trim()) }
+        for (bankLeg in billTransfers) {
+            val dupes = all.filter { other ->
+                other.id != bankLeg.id &&
+                    other.id !in removedIds &&
+                    other.paise == bankLeg.paise &&
+                    daysApart(bankLeg, other) <= 2L &&
+                    (other.kind == "Transfer" || other.kind == "Income") &&
+                    cardConfirmName.matches(other.name.trim()) &&
+                    !other.name.contains("balance transfer", ignoreCase = true) &&
+                    !other.name.contains("savings transfer", ignoreCase = true)
+            }
+            for (dupe in dupes) {
+                remove(dupe)
+                removedIds += dupe.id
+                changed++
+            }
+        }
+
+        // Step C: Dynamically learn owner name tokens from exact-name opposite-direction pairs (same paise, <= 1 day)
+        val ownerTokens = mutableSetOf<String>()
+        val active = all.filter { it.id !in removedIds }
+        for (exp in active.filter { it.kind == "Expense" }) {
+            if (genericUpiPlaceholder.matches(exp.name.trim()) || selfExcludedMerchants.containsMatchIn(exp.name)) continue
+            val expNorm = normalizedToken(exp.name)
+            if (expNorm.length < 6) continue
+            for (inc in active.filter { it.kind == "Income" && it.paise == exp.paise && daysApart(exp, it) <= 1L }) {
+                if (normalizedToken(inc.name) == expNorm) {
+                    ownerTokens += expNorm
+                    // Add first+second concatenated token prefix to catch VPA handles like name00@bank
+                    val parts = exp.name.trim().lowercase().split(Regex("""\s+""")).filter { it.length >= 4 }
+                    if (parts.size >= 2) ownerTokens += (parts[0] + parts[1])
+                }
+            }
+        }
+
+        // Step D: Collapse self-transfers matching learned owner tokens (same paise, <= 1 day)
+        if (ownerTokens.isNotEmpty()) {
+            fun looksLikeOwner(name: String): Boolean {
+                val n = normalizedToken(name)
+                return n.length >= 6 && ownerTokens.any { tok -> n == tok || n.startsWith(tok) || tok.startsWith(n) }
+            }
+            for (i in all.indices) {
+                val exp = all[i]
+                if (exp.id in removedIds || exp.kind != "Expense") continue
+                if (!looksLikeOwner(exp.name)) continue
+                val matchInc = all.firstOrNull { inc ->
+                    inc.id !in removedIds &&
+                        inc.id != exp.id &&
+                        inc.kind == "Income" &&
+                        inc.paise == exp.paise &&
+                        daysApart(exp, inc) <= 1L &&
+                        (looksLikeOwner(inc.name) || genericUpiPlaceholder.matches(inc.name.trim()))
+                }
+                if (matchInc != null) {
+                    val updated = exp.copy(name = "Self transfer", kind = "Transfer", category = "Transfer")
+                    save(updated)
+                    all[i] = updated
+                    remove(matchInc)
+                    removedIds += matchInc.id
+                    changed++
+                }
+            }
+        }
+
+        return changed
+    }
+    @Query("DELETE FROM entries WHERE id = :id AND NOT EXISTS (SELECT 1 FROM pending_changes WHERE entryId = :id)")
+    protected abstract suspend fun removeSynced(id: String)
+
+    @Transaction
+    open suspend fun merge(entries: List<Entry>, deleted: List<String>, versions: List<CloudVersion>) {
+        val unsynced = pending().mapTo(hashSetOf()) { it.entryId }
+        entries.filterNot { it.id in unsynced }.forEach { upsertEntry(it) }
+        deleted.forEach { removeSynced(it) }
+        versions.filterNot { it.id in unsynced }.forEach { recordVersion(it) }
+    }
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    protected abstract suspend fun claimSms(receipt: SmsReceipt): Long
+    @Query("SELECT * FROM sms_receipts WHERE needsReview = 1 ORDER BY receivedAt DESC")
+    abstract fun smsReviews(): Flow<List<SmsReceipt>>
+    @Query("SELECT * FROM sms_receipts WHERE needsReview = 0")
+    abstract suspend fun acceptedReceipts(): List<SmsReceipt>
+    @Query("SELECT * FROM sms_receipts WHERE needsReview = 1")
+    abstract suspend fun heldReceipts(): List<SmsReceipt>
+    @Query("SELECT * FROM sms_receipts WHERE sourceId = :sourceId LIMIT 1")
+    abstract suspend fun findReceipt(sourceId: String): SmsReceipt?
+    @Query("SELECT sourceId FROM sms_receipts WHERE needsReview = 1 AND reason IS NULL")
+    abstract suspend fun unclassifiedSmsReviews(): List<String>
+    @Query("UPDATE sms_receipts SET reason = :reason WHERE sourceId = :sourceId AND needsReview = 1 AND reason IS NULL")
+    abstract suspend fun labelSmsReview(sourceId: String, reason: String)
+    @Query("UPDATE sms_receipts SET needsReview = 0 WHERE sourceId = :sourceId")
+    abstract suspend fun dismissSmsReview(sourceId: String)
+    @Query("UPDATE sms_receipts SET needsReview = 0 WHERE sourceId IN (:sourceIds)")
+    abstract suspend fun dismissSmsReviews(sourceIds: List<String>)
+
+    @Transaction
+    open suspend fun approveSmsReview(sourceId: String, entry: Entry) {
+        save(entry)
+        dismissSmsReview(sourceId)
+    }
+
+    @Query("SELECT * FROM sms_receipts WHERE needsReview = 1 AND sourceId LIKE 'sms:%'")
+    abstract suspend fun pendingSmsReviews(): List<SmsReceipt>
+    @Query("UPDATE sms_receipts SET reason = :reason WHERE sourceId = :sourceId AND needsReview = 1")
+    abstract suspend fun updateSmsReview(sourceId: String, reason: String)
+    @Query("SELECT EXISTS(SELECT 1 FROM sms_receipts WHERE sourceId = :sourceId AND needsReview = 1)")
+    protected abstract suspend fun isPendingSmsReview(sourceId: String): Boolean
+
+    @Transaction
+    open suspend fun resolveSmsReview(sourceId: String, receipt: SmsReceipt, entry: Entry) {
+        if (!isPendingSmsReview(sourceId)) return
+        importSms(receipt, entry)
+        dismissSmsReview(sourceId)
+    }
+
+    @Transaction
+    open suspend fun importSms(receipt: SmsReceipt, entry: Entry?) {
+        if (claimSms(receipt) == -1L || entry == null) return
+        if (find(entry.id) == null) save(entry)
+    }
+
+    @Upsert protected abstract suspend fun upsertEntry(entry: Entry)
+    @Delete protected abstract suspend fun deleteEntry(entry: Entry)
+    @Upsert protected abstract suspend fun queue(change: PendingChange)
+
+    @Transaction
+    open suspend fun save(entry: Entry) {
+        upsertEntry(entry)
+        queue(PendingChange(entryId = entry.id, deleted = false))
+    }
+
+    @Transaction
+    open suspend fun remove(entry: Entry) {
+        deleteEntry(entry)
+        queue(PendingChange(entryId = entry.id, deleted = true))
+    }
 }
 
-@Database(entities = [Entry::class], version = 1, exportSchema = false)
+@Database(entities = [Entry::class, PendingChange::class, SmsReceipt::class, CloudVersion::class], version = 5, exportSchema = false)
 abstract class Store : RoomDatabase() {
     abstract fun ledger(): Ledger
+
+    companion object {
+        private val stores = mutableMapOf<String, Store>()
+
+        @Synchronized fun open(context: android.content.Context): Store {
+            check(!Cloud(context).ledgerLocked)
+            val name = accountScope(context).database
+            return stores.getOrPut(name) {
+                Room.databaseBuilder(context.applicationContext, Store::class.java, name)
+                    .addMigrations(ledgerMigration1To2, ledgerMigration2To3, ledgerMigration3To4,
+                        object : Migration(4, 5) {
+                            override fun migrate(db: SupportSQLiteDatabase) {
+                                db.execSQL("CREATE TABLE cloud_versions (id TEXT NOT NULL PRIMARY KEY, revision INTEGER NOT NULL)")
+                                db.execSQL("INSERT INTO cloud_versions SELECT id, 1 FROM entries")
+                                db.execSQL("INSERT OR IGNORE INTO cloud_versions SELECT entryId, 1 FROM pending_changes")
+                            }
+                        })
+                    .build()
+            }
+        }
+    }
+}
+
+private val ledgerMigration2To3 = object : Migration(2, 3) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("CREATE TABLE sms_receipts (sourceId TEXT NOT NULL PRIMARY KEY, needsReview INTEGER NOT NULL, sender TEXT NOT NULL, receivedAt INTEGER NOT NULL)")
+    }
+}
+
+private val ledgerMigration3To4 = object : Migration(3, 4) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE sms_receipts ADD COLUMN reason TEXT")
+    }
+}
+
+val ledgerMigration1To2 = object : Migration(1, 2) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("""
+            CREATE TABLE pending_changes (
+                entryId TEXT NOT NULL PRIMARY KEY,
+                changeId TEXT NOT NULL,
+                deleted INTEGER NOT NULL
+            )
+        """.trimIndent())
+        db.execSQL("""
+            INSERT INTO pending_changes (entryId, changeId, deleted)
+            SELECT id, id, 0 FROM entries
+        """.trimIndent())
+    }
 }
 
 fun parseAmount(text: String): Long? {

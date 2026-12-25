@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Request account deletion · Budgify</title>
+<style>
+body{font:1.1rem/1.55 system-ui;background:#090914;color:#f7f6ff;margin:8vh auto;max-width:34rem;padding:1rem}
+button,input{padding:.8rem;border-radius:1rem;color:inherit;background:#212135;font:inherit;border:1px solid #73738b;margin:.4rem 0}
+button{cursor:pointer;background:#fff;color:#181221}button:disabled{opacity:.55}label{display:block}h1{line-height:1.2}
+</style>
+<main>
+<strong>Budgify</strong>
+<h1>Request account deletion</h1>
+<p>Verify your account email to request removal of your profile and synced ledger. A request requires processing. It does not erase offline copies on your devices or your original SMS and email.</p>
+<form id="send"><label>Account email<br><input id="address" type="email" required autocomplete="email"></label>
+<button>Send verification code</button></form>
+<form id="verify" hidden><label>Code from your email<br><input id="code" type="text" required autocomplete="one-time-code" inputmode="numeric"></label>
+<label><input type="checkbox" required> I want to delete my account and synced data.</label>
+<button>Request deletion</button></form>
+<p role="status" id="result"></p>
+</main>
+<script type="module">
+const ref = 'STAGING_PROJECT_REF'
+const key = 'STAGING_PUBLIC_KEY'
+const byId = id => document.getElementById(id)
+const report = text => byId('result').textContent = text
+let email
+async function post(path, payload, token) {
+  const headers = {'Content-Type':'application/json',apikey:key}
+  if (token) headers.Authorization = 'Bearer ' + token
+  return fetch('https://' + ref + '.supabase.co' + path, {
+    method:'POST', redirect:'error', cache:'no-store', headers, body:JSON.stringify(payload)
+  })
+}
+byId('send').onsubmit = async event => {
+  event.preventDefault()
+  if (!/^[a-z]{20}$/.test(ref) || key === 'STAGING_PUBLIC_KEY') return report('This staging page is not configured.')
+  email = byId('address').value.trim()
+  try {
+    if (!(await post('/auth/v1/otp',{email,create_user:false})).ok) throw Error()
+    byId('send').hidden = true
+    byId('verify').hidden = false
+    report('Enter the code sent to your account email.')
+  } catch { report('Unable to send a verification code. Please try again later.') }
+}
+byId('verify').onsubmit = async event => {
+  event.preventDefault()
+  const button = byId('verify').querySelector('button')
+  button.disabled = true
+  try {
+    const response = await post('/auth/v1/verify',{email,token:byId('code').value.trim(),type:'email'})
+    if (!response.ok) throw Error()
+    const session = await response.json()
+    if (!session.access_token) throw Error()
+    try {
+      const request = await post('/rest/v1/budgify_deletion_requests',{confirmed:true},session.access_token)
+      if (!request.ok && request.status !== 409) throw Error()
+      byId('verify').hidden = true
+      report('Your deletion request is on file. Processing is pending.')
+    } finally {
+      await post('/auth/v1/logout?scope=local',{},session.access_token).catch(()=>{})
+    }
+  } catch { report('Request could not be confirmed. Reload to request a fresh code.') }
+  finally { button.disabled = false }
+}
+</script>
+</html>
