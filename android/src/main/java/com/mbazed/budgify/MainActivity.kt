@@ -467,6 +467,8 @@ private fun Home(
     val notice = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     var smsScreen by rememberSaveable { mutableStateOf(false) }
+    var budgetsScreen by rememberSaveable { mutableStateOf(false) }
+    var budgetPlan by remember(ledger) { mutableStateOf(BudgetMemory.load(context)) }
     var smsEnabled by remember { mutableStateOf(SmsImport.allowed(context)) }
     var reviewExamples by remember { mutableStateOf<List<Pair<String, String>>?>(null) }
     var reviewingDetail by remember { mutableStateOf<ReviewDetail?>(null) }
@@ -609,6 +611,7 @@ private fun Home(
         cloudScreen -> "cloud"
         smsScreen -> "sms"
         gmailScreen && signedIn -> "gmail"
+        budgetsScreen -> "budgets"
         appearanceScreen -> "appearance"
         settingsScreen -> "settings"
         !signedIn && !guestDismissed && all == null && !ledgerFailed && callback == null -> "opening"
@@ -880,6 +883,13 @@ private fun Home(
             notice = notice
         )
         "gmail" -> GmailScreen(cloud) { gmailScreen = false }
+        "budgets" -> BudgetsAndTrendsScreen(
+            month = month,
+            allEntries = all.orEmpty(),
+            plan = budgetPlan,
+            onPlanChanged = { budgetPlan = it },
+            close = { budgetsScreen = false }
+        )
         "appearance" -> AppearanceScreen(
             selectedTheme = themeId,
             selectedMode = appearanceMode,
@@ -894,7 +904,17 @@ private fun Home(
             openReview = { smsScreen = true }, openCloud = { cloudScreen = true },
             smsMessage = smsMessage, smsError = smsError,
             openAppearance = { appearanceScreen = true },
-            appearanceSummary = "${themeId.displayName} · ${appearanceMode.label}"
+            appearanceSummary = "${themeId.displayName} · ${appearanceMode.label}",
+            openBudgets = { budgetsScreen = true },
+            budgetSummary = when {
+                budgetPlan.overallPaise > 0L && budgetPlan.categoryPaise.isNotEmpty() ->
+                    "${money(budgetPlan.overallPaise)}/mo · ${budgetPlan.categoryPaise.size} categories"
+                budgetPlan.overallPaise > 0L -> "${money(budgetPlan.overallPaise)} monthly limit"
+                budgetPlan.categoryPaise.isNotEmpty() ->
+                    if (budgetPlan.categoryPaise.size == 1) "1 category limit"
+                    else "${budgetPlan.categoryPaise.size} category limits"
+                else -> "Set monthly and category limits"
+            }
         )
         else -> Dashboard(
             month, rows, all == null, ledgerFailed, dashboardList,
@@ -918,7 +938,10 @@ private fun Home(
                 editingError = ""
                 pendingReviewSourceId = null
                 editor = it
-            }
+            },
+            allEntries = all.orEmpty(),
+            budgetPlan = budgetPlan,
+            openBudgets = { budgetsScreen = true }
         )
     }
     }

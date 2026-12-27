@@ -179,11 +179,18 @@ internal fun Dashboard(
     month: YearMonth, rows: List<Entry>, loading: Boolean, failed: Boolean, listState: LazyListState,
     showSmsBanner: Boolean, smsRevoked: Boolean, onSmsLater: () -> Unit, onSmsAction: () -> Unit,
     changeMonth: (YearMonth) -> Unit, openSettings: () -> Unit,
-    retryLoad: () -> Unit, add: () -> Unit, edit: (Entry) -> Unit
+    retryLoad: () -> Unit, add: () -> Unit, edit: (Entry) -> Unit,
+    allEntries: List<Entry> = rows,
+    budgetPlan: BudgetPlan = BudgetPlan(),
+    openBudgets: () -> Unit = {}
 ) {
     val reducedMotion = LocalReducedMotion.current
     val spent = remember(rows) { rows.total("Expense") }
     val income = remember(rows) { rows.total("Income") }
+    val spentByCategory = remember(rows) {
+        rows.filter { it.kind == "Expense" }.groupingBy { it.category }.fold(0L) { acc, e -> acc + e.paise }
+    }
+    val trend = remember(allEntries, month) { computeMonthlyTrend(allEntries, month, months = 6) }
     val daily = remember(month, rows) {
         val byDay = rows.filter { it.kind == "Expense" }.groupingBy { it.day }.fold(0L) { sum, row -> sum + row.paise }
         List(month.lengthOfMonth()) { byDay[month.atDay(it + 1).toString()] ?: 0L }
@@ -372,6 +379,15 @@ internal fun Dashboard(
             }
             if (!loading && !failed) item {
                 CobaltFlowCard(spent = spent, income = income)
+            }
+            if (!loading && !failed) item(key = "budgets_card") {
+                DashboardBudgetCard(
+                    plan = budgetPlan,
+                    monthSpent = spent,
+                    categorySpent = spentByCategory,
+                    trend = trend,
+                    onOpen = openBudgets
+                )
             }
             if (spent > 0 && !loading && !failed) item {
                 CategoryBreakdown(
@@ -1005,6 +1021,8 @@ internal fun SettingsScreen(
     smsMessage: String, smsError: Boolean, ledger: Ledger, cloud: Cloud, openGmail: () -> Unit,
     openAppearance: () -> Unit = {},
     appearanceSummary: String = "Aurora · System",
+    openBudgets: () -> Unit = {},
+    budgetSummary: String = "Set monthly and category limits",
 ) {
     val context = androidx.compose.ui.platform.LocalContext.current
     val scope = rememberCoroutineScope()
@@ -1141,6 +1159,13 @@ internal fun SettingsScreen(
                     SettingsRow("Currency", "Indian rupee · INR", divider = true, leading = {
                         Text("₹", style = MaterialTheme.typography.titleLarge, color = primary)
                     })
+                    SettingsRow(
+                        "Budgets & trends",
+                        budgetSummary,
+                        divider = true,
+                        leading = { CalendarGlyph(primary, size = 20.dp) },
+                        onClick = openBudgets
+                    )
                     val savedRulesCount = remember(dialog) { CategoryMemory.rules(context).size }
                     SettingsRow(
                         "Categories",

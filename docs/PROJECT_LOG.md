@@ -2,6 +2,20 @@
 
 Update this file with each implementation change, decision, and verification result. Keep credentials, sign-in links, and transaction data out of the log.
 
+## Monthly & Category Budgets, 6-Month Spending Trends & Recurring Bills (2026-12-27)
+
+- **Account-scoped budget store & pure analytics engine (`BudgetsAndTrends.kt`, `AccountScope.kt`):**
+  - Added per-account `budgets` preference scope (`budgets$suffix`, zero Room schema migration) storing optional overall monthly limit and per-category caps cleanly isolated per signed-in account and guest ledger.
+  - Added `evaluateBudget()` (`UNSET`, `ON_TRACK`, `APPROACHING` at `>= 80%`, `EXCEEDED` at `> 100%`), `computeMonthlyTrend()` (trailing 6-month expense bar series + month-over-month delta ignoring transfers/income), and deterministic `detectRecurringExpenses()` (identifies repeating monthly charges across `>= 2` distinct months within `±15%` or `₹100` variance while excluding high-frequency daily merchants, wildly varying spend, and generic bank placeholders).
+- **Liquid Glass `Budgets & trends` experience (`BudgetsScreen.kt`, `Screens.kt`, `MainActivity.kt`):**
+  - Added `BudgetsAndTrendsScreen` with a Cobalt Liquid Glass monthly budget hero card (animated circular progress ring + color-coded status), interactive 6-month Spending trends bar chart with MoM delta pill, per-category progress bars for all 7 categories, automatically detected Recurring bills summary, and a dense opaque `BudgetLimitSheet` (`ModalDiffusion()`, `statusBarsPadding()`, `InsetField`).
+  - Integrated a compact `DashboardBudgetCard` on Dashboard (live overall bar, MoM pill, top budgeted categories) and a `Budgets & trends` entry row under `Settings → Personalization`.
+- **Verification:**
+  - Added `BudgetsAndTrendsTest.kt` (4 tests).
+  - Offline `gradle --offline --max-workers=2 --continue assembleDebug testDebugUnitTest lintDebug` passed: **147/147** unit tests passing (`0` failures, `0` errors, `0` skipped), **0 lint errors** (32 benign warnings), `verifySupabaseKey` passed, `git diff --check` clean.
+  - Signed pilot APK `android/build/outputs/apk/debug/Budgify-debug.apk` (`12,386,981` bytes, SHA-256 `1c9cdaff3f2ee0296735a108a3d963091a71b69bc4b3ef6a2900103001da9993`, V2 cert `07bf433eeeb0cd3b56cf9f5062b97fc3fac70aad59d28a958d3b23d41b07dfea`) installed in place on `emulator-5560` (data preserved).
+  - **Live end-to-end UI QA (`emulator-5560`, isolated `com.mbazed.budgify.staging` Guest mode; pilot untouched):** Added multi-month synthetic expenses (`Netflix` in Nov & Dec + `Weekly Groceries` in Dec), set `₹5,000` monthly cap (`97%` amber ring, `₹151 left · Approaching`), set `₹4,000` Food cap (`105%` crimson exceeded bar), verified `Spending trends` (`↑ 647% vs Nov`), verified `Recurring bills` detected `Netflix` (`Seen in 2 months · ~₹649/mo`), and verified live `DashboardBudgetCard`. Visually inspected all 4 screenshots with zero crashes or shader errors. Committed & pushed.
+
 ## Intelligent Categorization, Remembered Rules & Refund Reconciliation (2026-12-27)
 
 - **Account-scoped merchant category memory (`CategoryMemory.kt`, `AccountScope.kt`):**
