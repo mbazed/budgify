@@ -1,10 +1,14 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-feature android:name="android.hardware.telephony" android:required="false"/>
     <uses-permission android:name="android.permission.INTERNET"/>
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
     <uses-permission android:name="android.permission.READ_SMS"/>
     <uses-permission android:name="android.permission.RECEIVE_SMS"/>
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
-    <application android:icon="@drawable/budgify" android:label="Budgify" android:allowBackup="false" android:theme="@android:style/Theme.Material.Light.NoActionBar">
+    <queries>
+        <package android:name="com.google.android.gm"/>
+    </queries>
+    <application android:icon="@drawable/budgify" android:label="Budgify" android:allowBackup="false" android:theme="@style/Theme.Budgify.Splash">
         <activity android:name=".MainActivity" android:launchMode="singleTop" android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN"/>

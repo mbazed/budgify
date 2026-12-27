@@ -39,6 +39,9 @@ internal data class EmailAttachmentRef(
     val filename: String,
     val mimeType: String,
     val sizeBytes: Int,
+    val issuer: String? = null,
+    val instructions: Boolean = false,
+    val statementSuffix: String? = null,
 )
 
 internal enum class EmailParseSkipReason {
@@ -305,6 +308,10 @@ private val emailMerchantPaidToRegex = Regex(
     """\b(?:paid|sent|spent|charged)\s+(?:(?:₹|\bINR\b|\bRs\.?|USD|EUR|GBP|AED|SGD)\s*[0-9][0-9,]*(?:\.[0-9]{1,2})?\s+)?(?:to|at|for)\s+([^|.\r\n,;]{2,60}?)(?:\s+(?:on|via|using|from|with|ref|upi)\b|$)""",
     RegexOption.IGNORE_CASE
 )
+private val emailAtMerchantRegex = Regex(
+    """\b(?:spent|charged|purchase|txn|transaction)\b[^\r\n]{0,80}?\bat\s+([^|.\r\n,;]{2,60}?)(?:\s+(?:on|via|using|from|with|ref|upi|for|av(?:l|ailable))\b|$)""",
+    RegexOption.IGNORE_CASE
+)
 
 private val emailDateSlash4 = DateTimeFormatter.ofPattern("d/M/uuuu").withResolverStyle(ResolverStyle.STRICT)
 private val emailDateSlash2 = DateTimeFormatter.ofPattern("d/M/uu").withResolverStyle(ResolverStyle.STRICT)
@@ -454,7 +461,7 @@ private fun extractFromStructuredTable(
     val displayName = if (isRefund && !cleanedMerchant.startsWith("Refund:", ignoreCase = true)) {
         "Refund: $cleanedMerchant".take(80)
     } else cleanedMerchant
-    val category = if (kind == MailTxKind.DEBIT) inferExpenseCategory(displayName, fullText) else kind.name.lowercase(Locale.ROOT).replaceFirstChar { it.uppercase() }
+    val category = if (kind == MailTxKind.DEBIT) inferExpenseCategory(displayName) else kind.name.lowercase(Locale.ROOT).replaceFirstChar { it.uppercase() }
     val sourceId = "mail:$messageId:${UUID.nameUUIDFromBytes("$txDate|$paise|$currency|$kind|$displayName|$ref".toByteArray())}"
 
     return ExtractedEmailTx(
@@ -515,7 +522,7 @@ private fun extractFromProse(
                     originalMinorUnits = fxMinor,
                     sourceType = MailSourceType.EMAIL,
                 ),
-                category = if (kind == MailTxKind.DEBIT) inferExpenseCategory(merchant, flat) else "Income",
+                category = if (kind == MailTxKind.DEBIT) inferExpenseCategory(merchant) else "Income",
                 displayName = if (isRefund) "Refund: $merchant".take(80) else merchant,
                 isRefund = isRefund,
             ) to null
@@ -533,7 +540,11 @@ private fun extractFromProse(
                 res.direction == SmsDirection.CREDIT -> MailTxKind.CREDIT
                 else -> MailTxKind.DEBIT
             }
-            val merchantRaw = res.cardPurchase?.merchant ?: res.merchant ?: senderFallback
+            val merchantRaw = res.cardPurchase?.merchant
+                ?: res.merchant
+                ?: emailAtMerchantRegex.find(flat)?.groupValues?.get(1)
+                ?: emailMerchantPaidToRegex.find(flat)?.groupValues?.get(1)
+                ?: senderFallback
             val cleaned = cleanMerchantDisplayName(merchantRaw).ifBlank { senderFallback }.take(80)
             val displayName = when {
                 res.isRefund && !cleaned.startsWith("Refund:", ignoreCase = true) -> "Refund: $cleaned".take(80)
@@ -556,7 +567,7 @@ private fun extractFromProse(
                     accountSuffix = suffix,
                     sourceType = MailSourceType.EMAIL,
                 ),
-                category = if (kind == MailTxKind.DEBIT) inferExpenseCategory(displayName, flat) else when (kind) {
+                category = if (kind == MailTxKind.DEBIT) inferExpenseCategory(displayName) else when (kind) {
                     MailTxKind.TRANSFER -> "Transfer"
                     else -> "Income"
                 },
@@ -588,7 +599,7 @@ private fun extractFromProse(
                         accountSuffix = suffix,
                         sourceType = MailSourceType.EMAIL,
                     ),
-                    category = inferExpenseCategory(merchant, cleanedForSms),
+                    category = inferExpenseCategory(merchant),
                     displayName = merchant,
                 ) to null
             }
@@ -621,7 +632,7 @@ private fun extractFromProse(
                 accountSuffix = emailCardSuffixRegex.find(cleanedForSms)?.groupValues?.get(1),
                 sourceType = MailSourceType.EMAIL,
             ),
-            category = inferExpenseCategory(merchant, cleanedForSms),
+            category = inferExpenseCategory(merchant),
             displayName = merchant,
         ) to null
     }
@@ -648,7 +659,7 @@ private fun txDedupKey(item: ExtractedEmailTx): String {
 
 internal fun extractEmailTransactions(email: RawEmail): EmailExtractionResult {
     var parseError: String? = null
-    val pdfAttachments = try {
+    val rawAttachments = try {
         findPdfAttachments(email.messageId, email.root)
     } catch (_: Exception) {
         parseError = "Failed reading attachment metadata"
@@ -678,6 +689,11 @@ internal fun extractEmailTransactions(email: RawEmail): EmailExtractionResult {
     val secondaryText = if (plainBody.isNotBlank() && htmlBody.isNotBlank()) "$subject\n$htmlBody" else ""
     val fullInspect = "$combinedHeader\n$primaryText\n$secondaryText"
 
+    val statementSuffix = if (rawAttachments.isEmpty()) null else emailCardSuffixRegex.findAll(fullInspect)
+        .map { it.groupValues[1] }.distinct().take(2).singleOrNull()
+    val pdfAttachments = rawAttachments.map {
+        it.copy(issuer = statementIssuer(from, subject), instructions = hasStatementInstructions(fullInspect), statementSuffix = statementSuffix)
+    }
     if (!emailFinancialKeywords.containsMatchIn(fullInspect) && pdfAttachments.isEmpty()) {
         return EmailExtractionResult(
             isFinancial = false,

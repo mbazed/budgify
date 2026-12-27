@@ -49,6 +49,7 @@ private val canonicalMerchants = listOf(
     Regex("""\bdistrict\s+dining\b|\bdistrict\s+di\b""", RegexOption.IGNORE_CASE) to "District Dining",
     Regex("""\b(?:zomato|eternal\s+limited)\b""", RegexOption.IGNORE_CASE) to "Zomato",
     Regex("""\bblink\s+commerce\b|\bblinkit\b""", RegexOption.IGNORE_CASE) to "Blinkit",
+    Regex("""\bzepto\b.*""", RegexOption.IGNORE_CASE) to "Zepto",
     Regex("""\binnovative\s+retail\b|\bbig\s*basket\b""", RegexOption.IGNORE_CASE) to "BigBasket",
     Regex("""\bsulu\s+caf(?:e)?\b""", RegexOption.IGNORE_CASE) to "Sulu Cafe",
     Regex("""\bolam\s+caf(?:e)?\b""", RegexOption.IGNORE_CASE) to "Olam Cafe",
@@ -57,14 +58,19 @@ private val canonicalMerchants = listOf(
     Regex("""\blunchbox\s+cool\s*b(?:ar)?\b""", RegexOption.IGNORE_CASE) to "Lunchbox Cool Bar",
     Regex("""\buber\b.*""", RegexOption.IGNORE_CASE) to "Uber",
     Regex("""\bindian\s+railways?\b.*|\birctc\b.*""", RegexOption.IGNORE_CASE) to "Indian Railways",
-    Regex("""\beasy\s+trip\s+planners?\b|\beasemytrip\b""", RegexOption.IGNORE_CASE) to "EaseMyTrip",
+    Regex("""\beasy\s*trip\s*planners?\w*|\beasemytrip\b""", RegexOption.IGNORE_CASE) to "EaseMyTrip",
     Regex("""\babhibus\b""", RegexOption.IGNORE_CASE) to "AbhiBus",
-    Regex("""\bflipkart\s*intern(?:et|e)?\b|\bflipkart\b""", RegexOption.IGNORE_CASE) to "Flipkart",
+    Regex("""\bflipkart\w*""", RegexOption.IGNORE_CASE) to "Flipkart",
     Regex("""\bamazon\s+pay\b.*|\bamazon\b""", RegexOption.IGNORE_CASE) to "Amazon",
     Regex("""\bikea\s+india\b.*|\bikea\b""", RegexOption.IGNORE_CASE) to "IKEA",
+    Regex("""\bzudio\b.*""", RegexOption.IGNORE_CASE) to "Zudio",
     Regex("""\bnykaa\b.*""", RegexOption.IGNORE_CASE) to "Nykaa",
     Regex("""\bpothys\b.*""", RegexOption.IGNORE_CASE) to "Pothys",
-    Regex("""\bbigtree\s*entertainment\b|\bpaybookmyshow\b|\bbookmyshow\b""", RegexOption.IGNORE_CASE) to "BookMyShow",
+    Regex("""\bbig\s*tree\s*entertainment\b.*|\bpaybookmyshow\b|\bbook\s*my\s*show\w*.*""", RegexOption.IGNORE_CASE) to "BookMyShow",
+    Regex("""\b(?:medibuddy|phasorz)\b.*""", RegexOption.IGNORE_CASE) to "MediBuddy",
+    Regex("""\borbgen\s+technologies\b.*|\bticketnew\b.*""", RegexOption.IGNORE_CASE) to "Ticketnew",
+    Regex("""\bwonderla\w*""", RegexOption.IGNORE_CASE) to "Wonderla",
+    Regex("""\bcodashop\b.*""", RegexOption.IGNORE_CASE) to "Codashop",
     Regex("""\bcinepolis\b.*""", RegexOption.IGNORE_CASE) to "Cinepolis",
     Regex("""\bpvr\b.*""", RegexOption.IGNORE_CASE) to "PVR Cinemas",
     Regex("""\bgoogle\s*play\b.*""", RegexOption.IGNORE_CASE) to "Google Play",
@@ -147,7 +153,7 @@ private val fuelRegex = Regex(
     RegexOption.IGNORE_CASE
 )
 private val ecommerceRegex = Regex(
-    """\b(?:amazon|flipkart|myntra|ajio|meesho|nykaa|tatacliq|snapdeal)\b""",
+    """\b(?:amazon\w*|flipkart\w*|myntra|ajio|meesho|nykaa|tatacliq|snapdeal)\b""",
     RegexOption.IGNORE_CASE
 )
 private val retailShoppingRegex = Regex(
@@ -155,15 +161,15 @@ private val retailShoppingRegex = Regex(
     RegexOption.IGNORE_CASE
 )
 private val cinemaEventRegex = Regex(
-    """\b(?:bookmyshow|bigtree\s*entertainment|cinepolis|pvr|inox|wknd|district\b|movies?|cinemas?|theatre)\b""",
+    """\b(?:book\s*my\s*show\w*|big\s*tree\s*entertainment|ticketnew|orbgen|wonderla|cinepolis|pvr|inox|wknd|district\b|movies?|cinemas?|theatre)\b""",
     RegexOption.IGNORE_CASE
 )
 private val streamingGamingRegex = Regex(
-    """\b(?:netflix|spotify|youtube|hotstar|jiocinema|sonyliv|prime\s*video|apple\s*music|steam|playstation|xbox)\b""",
+    """\b(?:netflix|spotify|youtube|hotstar|jiocinema|sonyliv|prime\s*video|apple\s*music|codashop|steam|playstation|xbox)\b""",
     RegexOption.IGNORE_CASE
 )
 private val digitalAppBillRegex = Regex(
-    """\b(?:google\s*play|googleplay|adobe|apple\.com/bill|microsoft|openai|chatgpt|github|cloudflare|aws|digitalocean|notion)\b""",
+    """\b(?:google\s*play|googleplay|\bgoogle\b|adobe|apple\.com/bill|microsoft|openai|chatgpt|github|cloudflare|aws|digitalocean|notion|servarica|hetzner|vultr|linode|namecheap|godaddy|hostinger|vercel|render|supabase|anthropic|claude|cursor|perplexity|elevenlabs|midjourney|netlify)\b""",
     RegexOption.IGNORE_CASE
 )
 private val cardOrLoanBillRegex = Regex(
@@ -171,11 +177,11 @@ private val cardOrLoanBillRegex = Regex(
     RegexOption.IGNORE_CASE
 )
 private val utilityTelecomRegex = Regex(
-    """\b(?:jio|airtel|vodafone|\bvi\b|bsnl|kseb|bescom|electricity|water\s*bill|indane|bharat\s*gas|hp\s*gas|lpg|broadband|act\s*fibernet|recharge|utility|insurance)\b""",
+    """\b(?:jio|airtel|vodafone|\bvi\b|bsnl|kseb|bescom|electricity|water\s*bill|indane|bharat\s*gas|hp\s*gas|lpg|broadband|act\s*fibernet|recharge|utility|insurance|\bgst\b|igst|cgst|sgst|late\s+fee|finance\s+charge|annual\s+fee|markup\s+fee|surcharge|forex)\b""",
     RegexOption.IGNORE_CASE
 )
 private val healthClinicRegex = Regex(
-    """\b(?:transasia|hospital|clinic|beauty\s+clinic|medicals?|pharma(?:cy)?|medplus|apollo|1mg|pharmeasy|netmeds|diagnostics?|labs?|pathology|dental|dentist|aster|amrita|lakeshore|rajagiri|health|wellness|ayurveda|optical|gym|fitness|cult\.fit)\b""",
+    """\b(?:transasia|hospital|clinic|beauty\s+clinic|medicals?|pharma(?:cy)?|medplus|medibuddy|phasorz|practo|tata\s*1mg|apollo|1mg|pharmeasy|netmeds|diagnostics?|labs?|pathology|dental|dentist|aster|amrita|lakeshore|rajagiri|health|wellness|ayurveda|optical|gym|fitness|cult\.fit)\b""",
     RegexOption.IGNORE_CASE
 )
 

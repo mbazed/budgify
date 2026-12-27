@@ -25,7 +25,7 @@ import java.util.UUID
 import javax.net.ssl.SSLException
 
 internal const val DEFAULT_GMAIL_LOOKBACK_DAYS = 90
-internal const val DEFAULT_GMAIL_MAX_MESSAGES = 600
+internal const val DEFAULT_GMAIL_MAX_MESSAGES = 1000
 internal const val GMAIL_PAGE_SIZE = 100
 internal const val GMAIL_MAX_RETRIES = 3
 internal const val GMAIL_MAX_CONSECUTIVE_NETWORK_ERRORS = 5
@@ -63,6 +63,7 @@ internal data class GmailImportStats(
     val queryMode: GmailQueryMode = GmailQueryMode.BANKS_AND_ALERTS,
     val lookbackDays: Int = DEFAULT_GMAIL_LOOKBACK_DAYS,
     val emailsScanned: Int = 0,
+    val cachedMessages: Int = 0,
     val financialEmailsIdentified: Int = 0,
     val transactionsExtracted: Int = 0,
     val existingMatches: Int = 0,
@@ -81,6 +82,7 @@ internal data class GmailImportStats(
 ) {
     fun describeEmpty(): String {
         if (lastError != null) return lastError
+        if (emailsScanned == 0 && cachedMessages > 0) return "$cachedMessages emails already checked. No new downloads."
         if (emailsScanned == 0) {
             return when (syncMode) {
                 GmailSyncMode.INCREMENTAL -> "No new matching emails since your last Gmail sync."
@@ -116,6 +118,7 @@ internal data class GmailImportStats(
         .put("queryMode", queryMode.name)
         .put("lookbackDays", lookbackDays)
         .put("emailsScanned", emailsScanned)
+        .put("cachedMessages", cachedMessages)
         .put("financialEmailsIdentified", financialEmailsIdentified)
         .put("transactionsExtracted", transactionsExtracted)
         .put("existingMatches", existingMatches)
@@ -162,6 +165,7 @@ internal data class GmailImportStats(
                     .getOrDefault(GmailQueryMode.BANKS_AND_ALERTS),
                 lookbackDays = o.optInt("lookbackDays", DEFAULT_GMAIL_LOOKBACK_DAYS),
                 emailsScanned = o.optInt("emailsScanned"),
+                cachedMessages = o.optInt("cachedMessages"),
                 financialEmailsIdentified = o.optInt("financialEmailsIdentified"),
                 transactionsExtracted = o.optInt("transactionsExtracted"),
                 existingMatches = o.optInt("existingMatches"),
@@ -186,6 +190,9 @@ internal data class GmailScanProgress(
     val stage: String,
     val processed: Int = 0,
     val total: Int = 0,
+    val transactionsFound: Int? = null,
+    val skippedDuplicates: Int = 0,
+    val downloaded: Int = 0,
 )
 
 internal data class GmailCandidate(
@@ -241,18 +248,18 @@ internal data class GmailScanOutcome(
 internal object GmailQueryBuilder {
     // Official Indian & international bank/card/fintech alert & statement domains (keeps broad phrase fallback).
     val BANK_SENDER_DOMAINS = listOf(
-        "hdfcbank.net", "hdfcbank.com",
-        "icicibank.com",
-        "sbi.co.in", "alerts.sbi.co.in", "sbicard.com",
+        "hdfcbank.net", "hdfcbank.com", "hdfcbank.bank.in",
+        "icicibank.com", "icici.bank.in",
+        "sbi.co.in", "alerts.sbi.co.in", "sbi.bank.in", "cbssbi.com", "sbicard.com",
         "axis.bank.in", "axisbank.com",
         "kotak.bank.in", "kotakalert.bank.in", "kotak.com",
-        "bankofbaroda.co.in", "bobfinancial.com",
-        "idfcfirstbank.com", "indusind.com", "federalbank.co.in",
+        "bankofbaroda.co.in", "bankofbaroda.com", "bobfinancial.com", "bobcard.co.in",
+        "idfcfirstbank.com", "indusind.com", "federalbank.co.in", "federal.bank.in",
         "rblbank.com", "yesbank.in", "aubank.in",
         "canarabank.com", "unionbankofindia.co.in", "pnbindia.in",
         "hsbc.co.in", "sc.com", "citibank.com",
         "aexp.com", "americanexpress.com",
-        "getonecard.app", "cred.club",
+        "getonecard.app", "fpltechnologies.com", "cred.club",
         "phonepe.com", "paytm.com", "sliceit.com", "jupiter.money", "fi.money", "niyo.in",
     )
 
@@ -261,7 +268,7 @@ internal object GmailQueryBuilder {
         mode: GmailQueryMode = GmailQueryMode.BANKS_AND_ALERTS,
     ): String {
         val clampedDays = lookbackDays.coerceIn(7, 365)
-        val exclusions = "-category:promotions -category:social -category:forums -\"newsletter\" -\"pre-approved\""
+        val exclusions = "-category:promotions -category:social -category:forums -\"newsletter\" -\"webinar\" -\"one time password\" -\"login alert\""
         return when (mode) {
             GmailQueryMode.BANKS_AND_ALERTS -> {
                 val senders = BANK_SENDER_DOMAINS.joinToString(" OR ") { "from:$it" }
@@ -269,7 +276,9 @@ internal object GmailQueryBuilder {
                     "\"debited\"", "\"credited\"", "\"spent on\"", "\"transaction alert\"",
                     "\"was charged\"", "\"refund processed\"", "\"payment received\"",
                     "\"e-statement\"", "\"monthly statement\"", "\"card statement\"",
+                    "\"credit card statement\"", "\"account statement\"",
                     "\"credit card bill\"", "\"USD\"", "\"EUR\"", "\"GBP\"",
+                    "(has:attachment filename:pdf (statement OR e-statement OR estatement OR \"credit card\" OR \"account\"))",
                 ).joinToString(" OR ")
                 "newer_than:${clampedDays}d ($senders OR $alerts) $exclusions"
             }
@@ -279,12 +288,23 @@ internal object GmailQueryBuilder {
         }
     }
 
-    fun isLikelyStatementAttachment(filename: String): Boolean {
+    fun isLikelyStatementAttachment(filename: String, issuer: String? = null): Boolean {
         val lower = filename.lowercase(java.util.Locale.ROOT)
+        val excluded = listOf(
+            "order_id", "order_invoice", "user_charge_invoice", "invoice",
+            "ticketnew", "amort", "flexipay", "tnc", "w-8ben", "w8ben",
+            "account_opening", "opening_form", "brochure", "flyer", "policy",
+            "terms", "receipt", "agreement", "consent", "stamp duty",
+            "weekly_statement", "weekly statement", "application_form", "application form",
+            "emi letter", "emi_letter", "welcome_kit", "welcome kit",
+            "mitc", "schedule_of_charges", "schedule of charges",
+            "key_fact", "key fact", "kfs", "noc", "closure"
+        )
+        if (excluded.any { lower.contains(it) }) return false
         return lower.contains("statement") || lower.contains("stmt") ||
-            lower.contains("card") || lower.contains("acct") || lower.contains("account") ||
-            lower.contains("bill") || lower.contains("estmt") || lower.contains("e-stmt") ||
-            lower.contains("cc_") || lower.contains("summary")
+            lower.contains("estmt") || lower.contains("e-stmt") ||
+            lower.contains("cc_") || lower.contains("creditcard") ||
+            !issuer.isNullOrBlank()
     }
 
     fun encodeParam(value: String): String =
@@ -318,11 +338,33 @@ internal object GmailSyncState {
     private const val PREF_QUERY_MODE = "query_mode"
     private const val PREF_LAST_STATS = "last_stats_json"
     private const val PREF_CONNECTED_EMAIL = "connected_email"
+    private const val PREF_NEEDS_RECONNECT = "needs_reconnect"
 
     private fun prefs(context: Context) =
         context.getSharedPreferences(accountScope(context).gmailPrefs, Context.MODE_PRIVATE)
 
-    fun historyId(context: Context): String? = prefs(context).getString(PREF_HISTORY_ID, null)?.takeIf { it.isNotBlank() }
+    fun historyId(context: Context): String? = prefs(context).let {
+        if (it.getInt("parser", 0) == MAIL_PARSER_VERSION) it.getString(PREF_HISTORY_ID, null)?.ifBlank { null } else null
+    }
+    fun bindMailbox(context: Context, email: String) {
+        if (!email.equals(connectedEmail(context), true)) {
+            prefs(context).edit().putString(PREF_CONNECTED_EMAIL, email).remove(PREF_HISTORY_ID).apply()
+        }
+    }
+    fun automatic(context: Context) = prefs(context).getBoolean("automatic", false)
+    fun needsReconnect(context: Context): Boolean = prefs(context).getBoolean(PREF_NEEDS_RECONNECT, false)
+    fun setNeedsReconnect(context: Context, value: Boolean) {
+        prefs(context).edit().putBoolean(PREF_NEEDS_RECONNECT, value).apply()
+    }
+    fun pdfEnabled(context: Context) = prefs(context).getBoolean("autoPdf", false)
+    fun enablePdf(context: Context, value: Boolean) = prefs(context).edit().putBoolean("autoPdf", value).apply()
+    fun enableAutomatic(context: Context, value: Boolean) {
+        val edit = prefs(context).edit().putBoolean("automatic", value)
+        if (value) edit.putBoolean(PREF_NEEDS_RECONNECT, false)
+        edit.apply()
+        LedgerJobs.configureMail(context)
+    }
+    fun restart(context: Context) = prefs(context).edit().remove(PREF_HISTORY_ID).apply()
     fun lastSyncMs(context: Context): Long = prefs(context).getLong(PREF_LAST_SYNC_MS, 0L)
     fun lookbackDays(context: Context): Int = prefs(context).getInt(PREF_LOOKBACK_DAYS, DEFAULT_GMAIL_LOOKBACK_DAYS)
     fun queryMode(context: Context): GmailQueryMode =
@@ -338,20 +380,25 @@ internal object GmailSyncState {
             .putInt(PREF_LOOKBACK_DAYS, lookbackDays)
             .putString(PREF_QUERY_MODE, stats.queryMode.name)
             .putString(PREF_LAST_STATS, stats.toPrefsJson())
+            .putBoolean(PREF_NEEDS_RECONNECT, false)
+        edit.putInt("parser", MAIL_PARSER_VERSION)
         if (!historyId.isNullOrBlank()) edit.putString(PREF_HISTORY_ID, historyId)
+        else edit.remove(PREF_HISTORY_ID)
         edit.apply()
     }
 
     fun setLookbackDays(context: Context, days: Int) {
-        prefs(context).edit().putInt(PREF_LOOKBACK_DAYS, days).apply()
+        if (lookbackDays(context) != days)
+            prefs(context).edit().putInt(PREF_LOOKBACK_DAYS, days).remove(PREF_HISTORY_ID).apply()
     }
 
     fun setQueryMode(context: Context, mode: GmailQueryMode) {
-        prefs(context).edit().putString(PREF_QUERY_MODE, mode.name).apply()
+        if (queryMode(context) != mode)
+            prefs(context).edit().putString(PREF_QUERY_MODE, mode.name).remove(PREF_HISTORY_ID).apply()
     }
 
-    fun clear(context: Context) {
-        prefs(context).edit().clear().apply()
+    suspend fun clear(context: Context) {
+        MailSync.disconnect(context) { prefs(context).edit().clear().apply() }
     }
 }
 
@@ -477,7 +524,7 @@ internal suspend fun gmailGetWithRetry(
         when {
             resp.statusCode in 200..299 -> return resp
             allowNotFound && resp.statusCode == 404 -> return resp
-            resp.statusCode == 401 -> throw GmailApiException("Gmail session expired. Tap Check Gmail to reconnect.", 401)
+            resp.statusCode == 401 -> throw GmailApiException("Gmail access expired. Start another scan to reconnect.", 401)
             resp.statusCode == 403 && !resp.body.contains("rateLimitExceeded", ignoreCase = true) &&
                 !resp.body.contains("userRateLimitExceeded", ignoreCase = true) ->
                 throw GmailApiException("Gmail permission denied. Confirm read-only access and retry.", 403)
@@ -516,6 +563,10 @@ internal suspend fun scanGmail(
     maxMessages: Int = DEFAULT_GMAIL_MAX_MESSAGES,
     parallelFetchCount: Int = 1,
     autoDownloadStatements: Boolean = false,
+    onVerified: suspend () -> Unit = {},
+    cachedIds: Set<String> = emptySet(),
+    filterHistory: Boolean = false,
+    checkpoint: suspend (List<MailRecord>, List<GmailStatementItem>, List<GmailCandidate>) -> Unit = { _, _, _ -> },
     onProgress: (GmailScanProgress) -> Unit = {},
     sleeper: suspend (Long) -> Unit = { delay(it) },
 ): GmailScanOutcome {
@@ -525,34 +576,44 @@ internal suspend fun scanGmail(
     if (!actualEmail.equals(expectedEmail, ignoreCase = true)) {
         throw GmailApiException("Selected Gmail account does not match your Budgify sign-in email.")
     }
+    onVerified()
     val latestHistoryId = profile.optString("historyId").ifBlank { null }
 
     var syncMode = if (!startHistoryId.isNullOrBlank()) GmailSyncMode.INCREMENTAL else GmailSyncMode.FULL_WINDOW
     var partialResult = false
     val messageIds = linkedSetOf<String>()
+    val skippedIds = hashSetOf<String>()
+    fun include(id: String?): Boolean {
+        if (id == null || id in messageIds) return true
+        if (id in cachedIds) { skippedIds += id; return true }
+        if (messageIds.size >= maxMessages) { partialResult = true; return false }
+        messageIds += id
+        return true
+    }
 
-    suspend fun listFullWindow() {
+    suspend fun listFullWindow(stopWhenPageAllCached: Boolean = false) {
         val q = GmailQueryBuilder.encodeParam(GmailQueryBuilder.buildQuery(lookbackDays, queryMode))
         var pageToken: String? = null
-        var pageNum = 0
         do {
             currentCoroutineContext().ensureActive()
-            pageNum++
-            onProgress(GmailScanProgress("Listing emails (page $pageNum)…", messageIds.size, maxMessages))
+            onProgress(GmailScanProgress("Finding matching emails…"))
             val tokenParam = if (pageToken != null) "&pageToken=${GmailQueryBuilder.encodeParam(pageToken)}" else ""
             val path = "messages?maxResults=$GMAIL_PAGE_SIZE&q=$q&fields=messages(id),nextPageToken$tokenParam"
             val json = JSONObject(gmailGetWithRetry(transport, path, stage = "list", sleeper = sleeper).body)
             val arr = json.optJSONArray("messages")
+            var pageSize = 0
+            var pageUncached = 0
             if (arr != null) {
                 for (i in 0 until arr.length()) {
-                    if (messageIds.size >= maxMessages) {
-                        partialResult = true
-                        return
+                    val id = arr.optJSONObject(i)?.optString("id")?.ifBlank { null }
+                    if (id != null) {
+                        pageSize++
+                        if (id !in cachedIds) pageUncached++
                     }
-                    val id = arr.optJSONObject(i)?.optString("id")?.takeIf { it.isNotBlank() }
-                    if (id != null) messageIds += id
+                    if (!include(id)) return
                 }
             }
+            if (stopWhenPageAllCached && pageSize > 0 && pageUncached == 0) return
             pageToken = json.optString("nextPageToken").ifBlank { null }
         } while (pageToken != null)
     }
@@ -562,7 +623,7 @@ internal suspend fun scanGmail(
         var expired = false
         do {
             currentCoroutineContext().ensureActive()
-            onProgress(GmailScanProgress("Checking new emails…", messageIds.size, maxMessages))
+            onProgress(GmailScanProgress("Checking for new emails…"))
             val tokenParam = if (pageToken != null) "&pageToken=${GmailQueryBuilder.encodeParam(pageToken)}" else ""
             val path = "history?startHistoryId=${GmailQueryBuilder.encodeParam(startHistoryId)}&historyTypes=messageAdded&maxResults=$GMAIL_PAGE_SIZE$tokenParam"
             val resp = gmailGetWithRetry(transport, path, allowNotFound = true, stage = "history", sleeper = sleeper)
@@ -576,27 +637,29 @@ internal suspend fun scanGmail(
                 for (i in 0 until history.length()) {
                     val added = history.optJSONObject(i)?.optJSONArray("messagesAdded") ?: continue
                     for (j in 0 until added.length()) {
-                        if (messageIds.size >= maxMessages) {
-                            partialResult = true
-                            break
-                        }
-                        val id = added.optJSONObject(j)?.optJSONObject("message")?.optString("id")
-                            ?.takeIf { it.isNotBlank() }
-                        if (id != null) messageIds += id
+                        val id = added.optJSONObject(j)?.optJSONObject("message")?.optString("id")?.ifBlank { null }
+                        if (!include(id)) break
                     }
                 }
             }
             pageToken = json.optString("nextPageToken").ifBlank { null }
         } while (pageToken != null && !partialResult)
 
+        // History contains all additions, including unrelated private mail. Apply the
+        // configured Gmail search server-side before requesting any message bodies.
+        if (!expired && filterHistory && messageIds.isNotEmpty()) {
+            messageIds.clear()
+            partialResult = false
+            listFullWindow(stopWhenPageAllCached = true)
+        }
         if (expired) {
             messageIds.clear()
             partialResult = false
             syncMode = GmailSyncMode.FALLBACK_FULL_AFTER_404
-            listFullWindow()
+            listFullWindow(stopWhenPageAllCached = false)
         }
     } else {
-        listFullWindow()
+        listFullWindow(stopWhenPageAllCached = false)
     }
 
     val existingReceiptIds = acceptedReceipts.mapTo(hashSetOf()) { it.sourceId }
@@ -680,8 +743,8 @@ internal suspend fun scanGmail(
             matchedSmsIds = decision.matchedSmsIds,
             sourceLabel = sourceLabel,
             isRefund = isRefund,
-            originalCurrency = tx.originalCurrency,
-            originalMinorUnits = tx.originalMinorUnits,
+            originalCurrency = tx.originalCurrency ?: tx.currency.takeIf { !it.equals("INR", true) },
+            originalMinorUnits = tx.originalMinorUnits ?: tx.paise.takeIf { !tx.currency.equals("INR", true) },
         )
     }
 
@@ -713,11 +776,17 @@ internal suspend fun scanGmail(
         currentCoroutineContext().ensureActive()
         onProgress(
             GmailScanProgress(
-                stage = "Analyzing ${processedCount + 1}/${idList.size} · ${candidates.size} found…",
+                stage = "Scanning emails",
                 processed = processedCount,
                 total = idList.size,
+                transactionsFound = transactionsExtracted,
+                skippedDuplicates = duplicatesSkipped,
+                downloaded = emailsScanned,
             )
         )
+        val records = mutableListOf<MailRecord>()
+        val candidateStart = candidates.size
+        val statementStart = statements.size
         val fetched = if (chunk.size == 1) {
             listOf(fetchMessageJson(chunk.single()))
         } else {
@@ -728,6 +797,7 @@ internal suspend fun scanGmail(
         for ((msgId, result) in fetched) {
             currentCoroutineContext().ensureActive()
             processedCount++
+            var resultCode = "FAILED"
             try {
                 val msgJson = result.getOrThrow()
                 consecutiveNetworkErrors = 0
@@ -739,6 +809,7 @@ internal suspend fun scanGmail(
                     financialIdentified++
                 }
                 if (extracted.transactions.isEmpty() && extracted.statementAttachments.isEmpty()) {
+                    if (extracted.parseError == null) resultCode = "SKIPPED"
                     recordSkip(extracted.skipReason ?: EmailParseSkipReason.NON_FINANCIAL)
                     continue
                 }
@@ -771,7 +842,7 @@ internal suspend fun scanGmail(
                         currentCoroutineContext().ensureActive()
                         statementAttachmentsFound++
                         if (!autoDownloadStatements) {
-                            val likely = GmailQueryBuilder.isLikelyStatementAttachment(att.filename)
+                            val likely = GmailQueryBuilder.isLikelyStatementAttachment(att.filename, att.issuer)
                             val item = GmailStatementItem(
                                 attachment = att,
                                 emailDateMs = rawEmail.internalDateMs,
@@ -818,6 +889,7 @@ internal suspend fun scanGmail(
                         }
                     }
                 }
+                if (extracted.parseError == null) resultCode = "CHECKED"
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (api: GmailApiException) {
@@ -829,18 +901,26 @@ internal suspend fun scanGmail(
                 consecutiveNetworkErrors++
                 if (consecutiveNetworkErrors >= GMAIL_MAX_CONSECUTIVE_NETWORK_ERRORS) {
                     partialResult = true
-                    pausedError = "Stopped after $emailsScanned of ${idList.size} email(s): ${api.message ?: "network error"} Showing items found so far."
-                    break@batchLoop
+                    pausedError = "Scan paused after $emailsScanned of ${idList.size} emails. " +
+                        "${api.message ?: "Check your connection and try again."} Showing items found so far."
+                    break
                 }
             } catch (_: Exception) {
                 parsingFailures++
                 recordSkip(EmailParseSkipReason.UNSUPPORTED_FORMAT)
+            } finally {
+                records += MailRecord(msgId, resultCode)
             }
         }
+        // Commit only after the corresponding ledger writes have succeeded.
+        checkpoint(records, statements.drop(statementStart), candidates.drop(candidateStart))
+        if (pausedError != null) break@batchLoop
     }
 
+    onProgress(GmailScanProgress("Finishing email review…", processedCount, idList.size,
+        transactionsExtracted, duplicatesSkipped, emailsScanned))
     val sortedStatements = statements.sortedByDescending {
-        GmailQueryBuilder.isLikelyStatementAttachment(it.attachment.filename)
+        GmailQueryBuilder.isLikelyStatementAttachment(it.attachment.filename, it.attachment.issuer)
     }
     val reviewCount = candidates.count { it.isAmbiguous || it.isFxReview || it.isFxReconciled }
     val stats = GmailImportStats(
@@ -848,6 +928,7 @@ internal suspend fun scanGmail(
         queryMode = queryMode,
         lookbackDays = lookbackDays,
         emailsScanned = emailsScanned,
+        cachedMessages = skippedIds.size,
         financialEmailsIdentified = financialIdentified,
         transactionsExtracted = transactionsExtracted,
         existingMatches = existingMatches,
@@ -875,13 +956,46 @@ internal suspend fun scanGmail(
 internal data class ProcessedStatement(
     val item: GmailStatementItem,
     val lines: List<StatementTxLine>,
+    val matchedPassword: String? = null,
+    val emailHint: String? = null,
 )
+
+internal suspend fun fetchStatementEmailText(
+    transport: GmailTransport,
+    messageId: String,
+    sleeper: suspend (Long) -> Unit = { delay(it) },
+): String? {
+    return try {
+        val path = "messages/${GmailQueryBuilder.encodeParam(messageId)}?format=full&fields=id,snippet,payload"
+        val rawJson = JSONObject(gmailGetWithRetry(transport, path, stage = "hint", sleeper = sleeper).body)
+        val rawEmail = parseRawEmailJson(rawJson)
+        val (plain, html) = extractBodyText(rawEmail.root)
+        listOf(plain, html, rawEmail.snippet)
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .joinToString("\n")
+            .ifBlank { null }
+    } catch (cancel: CancellationException) {
+        throw cancel
+    } catch (_: Exception) {
+        null
+    }
+}
+
+internal suspend fun fetchStatementInstructionHint(
+    transport: GmailTransport,
+    messageId: String,
+    sleeper: suspend (Long) -> Unit = { delay(it) },
+): String? = fetchStatementEmailText(transport, messageId, sleeper)?.let(::extractPasswordInstructionHint)
 
 internal suspend fun processStatementAttachment(
     transport: GmailTransport,
     attachment: EmailAttachmentRef,
     emailDateMs: Long,
     password: String?,
+    candidatePasswords: List<String> = emptyList(),
+    fallbackCandidatesProvider: (suspend () -> Pair<List<String>, String?>)? = null,
     sleeper: suspend (Long) -> Unit = { delay(it) },
 ): ProcessedStatement {
     if (attachment.sizeBytes > MAX_PDF_BYTES) {
@@ -898,10 +1012,17 @@ internal suspend fun processStatementAttachment(
     val rawBytes = try {
         val data = attachment.inlineData ?: run {
             val attId = attachment.attachmentId
-                ?: return ProcessedStatement(
+            if (attId == null) {
+                // Small inline PDFs are never persisted. Retrieve just their parent on demand.
+                val path = "messages/${GmailQueryBuilder.encodeParam(attachment.messageId)}?format=full&fields=id,payload"
+                val raw = JSONObject(gmailGetWithRetry(transport, path, stage = "attachment", sleeper = sleeper).body)
+                return@run findPdfAttachments(attachment.messageId, parseMimePartJson(raw.optJSONObject("payload")))
+                    .singleOrNull { it.storageId() == attachment.storageId() }?.inlineData
+                    ?: return ProcessedStatement(
                     GmailStatementItem(attachment, emailDateMs, StatementAttachmentState.FETCH_FAILED, "Attachment data missing."),
                     emptyList(),
                 )
+            }
             val path = "messages/${GmailQueryBuilder.encodeParam(attachment.messageId)}/attachments/${GmailQueryBuilder.encodeParam(attId)}"
             JSONObject(gmailGetWithRetry(transport, path, stage = "attachment", sleeper = sleeper).body).optString("data")
         }
@@ -914,12 +1035,66 @@ internal suspend fun processStatementAttachment(
             emptyList(),
         )
     }
-    return when (val extracted = extractPdfText(rawBytes, password)) {
+    val attempts: List<String?> = when {
+        password != null -> buildList {
+            add(password)
+            val trimmed = password.trim()
+            if (trimmed.isNotEmpty()) {
+                add(trimmed)
+                add(trimmed.lowercase())
+                add(trimmed.uppercase())
+            }
+        }.distinct()
+        candidatePasswords.isNotEmpty() -> candidatePasswords.distinct()
+        else -> listOf(null)
+    }
+    val tried = mutableSetOf<String?>()
+    var matchedPassword: String? = null
+    var emailHint: String? = null
+    var extracted: PdfExtractResult = PdfExtractResult.PasswordRequired
+    for (candidate in attempts) {
+        currentCoroutineContext().ensureActive()
+        tried += candidate
+        val attemptResult = extractPdfText(rawBytes, candidate)
+        if (attemptResult is PdfExtractResult.Success) {
+            extracted = attemptResult
+            matchedPassword = candidate
+            break
+        }
+        extracted = attemptResult
+        if (attemptResult !is PdfExtractResult.WrongPassword) break
+    }
+    if (password == null &&
+        (extracted is PdfExtractResult.PasswordRequired || extracted is PdfExtractResult.WrongPassword) &&
+        fallbackCandidatesProvider != null
+    ) {
+        val (extraCandidates, hint) = fallbackCandidatesProvider()
+        emailHint = hint
+        for (candidate in extraCandidates.distinct()) {
+            if (candidate in tried) continue
+            currentCoroutineContext().ensureActive()
+            tried += candidate
+            val attemptResult = extractPdfText(rawBytes, candidate)
+            if (attemptResult is PdfExtractResult.Success) {
+                extracted = attemptResult
+                matchedPassword = candidate
+                break
+            }
+            extracted = attemptResult
+            if (attemptResult !is PdfExtractResult.WrongPassword) break
+        }
+    }
+    // If derived candidates were auto-tried and none matched, prompt manually without saying "wrong password".
+    val triedAuto = password == null && (candidatePasswords.isNotEmpty() || tried.any { !it.isNullOrEmpty() })
+    if (triedAuto && extracted is PdfExtractResult.WrongPassword) {
+        extracted = PdfExtractResult.PasswordRequired
+    }
+    return when (val finalResult = extracted) {
         is PdfExtractResult.Success -> {
             val fallback = if (emailDateMs > 0L) {
                 Instant.ofEpochMilli(emailDateMs).atZone(ZoneId.systemDefault()).toLocalDate()
             } else LocalDate.now()
-            val parsed = parseStatementText(extracted.text, fallbackDate = fallback, sourcePrefix = "stmt:${attachment.messageId}")
+            val parsed = parseStatementText(finalResult.text, fallbackDate = fallback, sourcePrefix = "stmt:${attachment.messageId}")
             val detail = buildString {
                 append(parsed.issuer ?: "Statement")
                 if (!parsed.cardSuffix.isNullOrBlank()) append(" ••${parsed.cardSuffix}")
@@ -940,6 +1115,8 @@ internal suspend fun processStatementAttachment(
                     totalRowsExcluded = parsed.totalRowsExcluded,
                 ),
                 parsed.transactions,
+                matchedPassword = matchedPassword,
+                emailHint = emailHint,
             )
         }
         PdfExtractResult.PasswordRequired -> ProcessedStatement(
@@ -950,6 +1127,7 @@ internal suspend fun processStatementAttachment(
                 detail = "Password-protected PDF. Unlock on-device to extract transactions.",
             ),
             emptyList(),
+            emailHint = emailHint,
         )
         PdfExtractResult.WrongPassword -> ProcessedStatement(
             GmailStatementItem(
@@ -959,15 +1137,17 @@ internal suspend fun processStatementAttachment(
                 detail = "Incorrect password. Try again (passwords are never saved).",
             ),
             emptyList(),
+            emailHint = emailHint,
         )
         is PdfExtractResult.UnsupportedEncryption -> ProcessedStatement(
             GmailStatementItem(
                 attachment = attachment,
                 emailDateMs = emailDateMs,
                 state = StatementAttachmentState.UNSUPPORTED_ENCRYPTION,
-                detail = "Uses PDF encryption V${extracted.version}/R${extracted.revision} (not yet supported offline).",
+                detail = "Uses PDF encryption V${finalResult.version}/R${finalResult.revision} (not yet supported offline).",
             ),
             emptyList(),
+            emailHint = emailHint,
         )
         PdfExtractResult.ScannedOrImageOnly -> ProcessedStatement(
             GmailStatementItem(
@@ -977,6 +1157,7 @@ internal suspend fun processStatementAttachment(
                 detail = "Image-only/scanned PDF contains no extractable text.",
             ),
             emptyList(),
+            emailHint = emailHint,
         )
         PdfExtractResult.TooLarge -> ProcessedStatement(
             GmailStatementItem(
@@ -986,15 +1167,17 @@ internal suspend fun processStatementAttachment(
                 detail = "PDF exceeded safe decompression limits.",
             ),
             emptyList(),
+            emailHint = emailHint,
         )
         is PdfExtractResult.Malformed -> ProcessedStatement(
             GmailStatementItem(
                 attachment = attachment,
                 emailDateMs = emailDateMs,
                 state = StatementAttachmentState.MALFORMED,
-                detail = "Unreadable PDF (${extracted.reason}).",
+                detail = "Unreadable PDF (${finalResult.reason}).",
             ),
             emptyList(),
+            emailHint = emailHint,
         )
     }
 }

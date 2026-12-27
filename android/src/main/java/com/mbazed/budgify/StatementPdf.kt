@@ -65,9 +65,82 @@ private data class PdfEncryptInfo(
     val permissions: Int,
     val fileId: ByteArray,
     val isAes128: Boolean,
+    val encryptMetadata: Boolean = true,
 )
 
+// ISO 32000-2, standard security handler, user password only.
+private fun userDigest(password: ByteArray, salt: ByteArray, revision: Int): ByteArray {
+    var digest = MessageDigest.getInstance("SHA-256").digest(password + salt)
+    if (revision == 5) return digest
+    var round = 0
+    var last: Int
+    val aes = Cipher.getInstance("AES/CBC/NoPadding")
+    val hashes = listOf("SHA-256", "SHA-384", "SHA-512").map { MessageDigest.getInstance(it) }
+    do {
+        val unit = password + digest
+        val block = ByteArray(unit.size * 64)
+        repeat(64) { unit.copyInto(block, it * unit.size) }
+        aes.init(Cipher.ENCRYPT_MODE, SecretKeySpec(digest, 0, 16, "AES"), IvParameterSpec(digest, 16, 16))
+        val encrypted = aes.doFinal(block)
+        block.fill(0)
+        unit.fill(0)
+        // 256 mod 3 = 1, so the first 128 bits mod 3 equal the byte sum mod 3.
+        val index = (0 until 16).sumOf { encrypted[it].toInt() and 255 } % 3
+        digest = hashes[index].digest(encrypted)
+        last = encrypted.last().toInt() and 255
+        round++
+    } while (round < 64 || last > round - 32)
+    return digest.copyOf(32)
+}
+
+private fun openStandardKey(input: String, revision: Int, user: ByteArray, wrapped: ByteArray): ByteArray? {
+    val normalized = if (revision == 6) java.text.Normalizer.normalize(input, java.text.Normalizer.Form.NFKC) else input
+    val bytes = normalized.toByteArray(Charsets.UTF_8)
+    val pw = bytes.copyOf(minOf(bytes.size, 127))
+    bytes.fill(0)
+    try {
+        val check = userDigest(pw, user.copyOfRange(32, 40), revision)
+        if (!MessageDigest.isEqual(check, user.copyOf(32))) return null
+        val key = userDigest(pw, user.copyOfRange(40, 48), revision)
+        return try {
+            Cipher.getInstance("AES/CBC/NoPadding").run {
+                init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), IvParameterSpec(ByteArray(16)))
+                doFinal(wrapped)
+            }
+        } finally { key.fill(0) }
+    } finally { pw.fill(0) }
+}
+
+private fun inspectR56Permissions(key: ByteArray, perms: ByteArray, permissions: Int, fallbackMetadata: Boolean): Boolean {
+    val data = runCatching {
+        Cipher.getInstance("AES/ECB/NoPadding").run {
+            init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"))
+            doFinal(perms)
+        }
+    }.getOrNull() ?: run {
+        logPdfDiag("r56 perms=DecryptFail p=$permissions fallbackMeta=$fallbackMetadata")
+        return fallbackMetadata
+    }
+    if (data.size < 12) return fallbackMetadata
+    val magic = String(data, 9, 3, Charsets.US_ASCII) == "adb"
+    val permMatch = java.nio.ByteBuffer.wrap(data, 0, 4).order(java.nio.ByteOrder.LITTLE_ENDIAN).int == permissions
+    val metaFlag = data[8].toInt() == 'T'.code
+    if (magic) {
+        if (!permMatch || metaFlag != fallbackMetadata) {
+            logPdfDiag("r56 perms=Relaxed permMatch=$permMatch metaFlag=$metaFlag headerMeta=$fallbackMetadata")
+        }
+        return metaFlag
+    }
+    logPdfDiag("r56 perms=MagicMismatch permMatch=$permMatch fallbackMeta=$fallbackMetadata")
+    return fallbackMetadata
+}
+
+private fun logPdfDiag(message: String) {
+    runCatching { android.util.Log.w("BudgifyPdf", message) }
+}
+
 internal fun extractPdfText(pdfBytes: ByteArray, password: String? = null): PdfExtractResult {
+    var fileKey: ByteArray? = null
     return try {
         if (pdfBytes.size > MAX_PDF_BYTES) return PdfExtractResult.TooLarge
         if (pdfBytes.size < 8) return PdfExtractResult.Malformed("Empty or truncated PDF")
@@ -77,18 +150,21 @@ internal fun extractPdfText(pdfBytes: ByteArray, password: String? = null): PdfE
         val latin1 = String(pdfBytes, StandardCharsets.ISO_8859_1)
         val objRegex = Regex("""(\d+)\s+(\d+)\s+obj\b([\s\S]*?)endobj""")
         val objects = objRegex.findAll(latin1).toList()
+        val objBodyByNum = objects.associate { (it.groupValues[1].toIntOrNull() ?: -1) to it.groupValues[3] }
 
-        // Detect /Encrypt dictionary if present
-        var fileKey: ByteArray? = null
+        // Detect /Encrypt dictionary if present (use last occurrence for incremental updates)
+        var metadata = true
         var encryptInfo: PdfEncryptInfo? = null
-        val encryptRefMatch = Regex("""/Encrypt\s+(\d+)\s+\d+\s+R""").find(latin1)
+        val encryptRefMatch = Regex("""/Encrypt\s+(\d+)\s+\d+\s+R\b""").findAll(latin1).lastOrNull()
         val encryptDictRaw: String? = when {
             encryptRefMatch != null -> {
                 val targetObjNum = encryptRefMatch.groupValues[1].toIntOrNull()
-                objects.firstOrNull { it.groupValues[1].toIntOrNull() == targetObjNum }?.groupValues?.get(3)
+                objects.lastOrNull { it.groupValues[1].toIntOrNull() == targetObjNum }?.groupValues?.get(3)
             }
             latin1.contains("/Encrypt") -> {
-                Regex("""/Encrypt\s*<<([\s\S]*?)>>""").find(latin1)?.groupValues?.get(1)
+                Regex("""/Encrypt\s*<<""").findAll(latin1).lastOrNull()?.let { m ->
+                    extractBalancedPdfDict(latin1, m.range.last - 1)
+                }
             }
             else -> null
         }
@@ -96,38 +172,82 @@ internal fun extractPdfText(pdfBytes: ByteArray, password: String? = null): PdfE
         if (encryptDictRaw != null) {
             val v = Regex("""/V\s+(\d+)""").find(encryptDictRaw)?.groupValues?.get(1)?.toIntOrNull() ?: 0
             val r = Regex("""/R\s+(\d+)""").find(encryptDictRaw)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+            val encryptMetadata = !Regex("""/EncryptMetadata\s+false\b""").containsMatchIn(encryptDictRaw)
+            metadata = encryptMetadata
             if (r >= 5 || v >= 5) {
-                return PdfExtractResult.UnsupportedEncryption(v, r)
+                val user = extractPdfDictBinaryValue(encryptDictRaw, "/U")
+                val wrapped = extractPdfDictBinaryValue(encryptDictRaw, "/UE")
+                val perms = extractPdfDictBinaryValue(encryptDictRaw, "/Perms")
+                val permissions = Regex("""/P\s+(-?\d+)""").find(encryptDictRaw)?.groupValues?.get(1)?.toLongOrNull()?.toInt()
+                val hasStd = Regex("""/Filter\s*/Standard\b""").containsMatchIn(encryptDictRaw)
+                val hasAesV3 = Regex("""/CFM\s*/AESV3\b""").containsMatchIn(encryptDictRaw)
+                if (v != 5 || r !in 5..6 || user?.size != 48 || wrapped?.size != 32 ||
+                    perms?.size != 16 || permissions == null || !hasStd || !hasAesV3) {
+                    logPdfDiag("r56 result=UnsupportedEncryption v=$v r=$r meta=$encryptMetadata hasStd=$hasStd hasAesV3=$hasAesV3 uLen=${user?.size} ueLen=${wrapped?.size} permsLen=${perms?.size} p=$permissions pwSet=${!password.isNullOrEmpty()}")
+                    return PdfExtractResult.UnsupportedEncryption(v, r)
+                }
+                fileKey = openStandardKey(password.orEmpty(), r, user, wrapped)
+                    ?: run {
+                        val outcome = if (password.isNullOrEmpty()) "PasswordRequired" else "WrongPassword"
+                        if (!password.isNullOrEmpty()) {
+                            logPdfDiag("r56 result=$outcome v=$v r=$r meta=$encryptMetadata hasStd=$hasStd hasAesV3=$hasAesV3 uLen=${user.size} ueLen=${wrapped.size} permsLen=${perms.size} p=$permissions pwSet=true")
+                        }
+                        return if (password.isNullOrEmpty()) PdfExtractResult.PasswordRequired else PdfExtractResult.WrongPassword
+                    }
+                metadata = inspectR56Permissions(fileKey, perms, permissions, metadata)
+            } else {
+                val lengthBits = extractPdfKeyLengthBits(encryptDictRaw, r)
+                val p = Regex("""/P\s+(-?\d+)""").find(encryptDictRaw)?.groupValues?.get(1)?.toLongOrNull()?.toInt() ?: 0
+                val oBytes = extractPdfDictBinaryValue(encryptDictRaw, "/O")
+                val uBytes = extractPdfDictBinaryValue(encryptDictRaw, "/U")
+                val idList = extractAllTrailerFileIds(latin1)
+                val isAes = r == 4 && Regex("""/CFM\s*/AESV2""").containsMatchIn(encryptDictRaw)
+                val hasV2 = Regex("""/CFM\s*/V2\b""").containsMatchIn(encryptDictRaw)
+                if (r !in 2..4 || oBytes == null || uBytes == null || idList.isEmpty()) {
+                    logPdfDiag("r24 result=UnsupportedEncryption v=$v r=$r bits=$lengthBits meta=$encryptMetadata isAes=$isAes hasV2=$hasV2 oLen=${oBytes?.size} uLen=${uBytes?.size} idCount=${idList.size} p=$p pwSet=${!password.isNullOrEmpty()}")
+                    return PdfExtractResult.UnsupportedEncryption(v, r)
+                }
+                val candidatePassword = password.orEmpty()
+                var matchedInfo: PdfEncryptInfo? = null
+                var matchedKey: ByteArray? = null
+                for (candidateId in idList) {
+                    val candidateInfo = PdfEncryptInfo(
+                        objectNumber = encryptRefMatch?.groupValues?.get(1)?.toIntOrNull(),
+                        version = v,
+                        revision = r,
+                        keyLengthBits = lengthBits,
+                        ownerBytes = oBytes,
+                        userBytes = uBytes,
+                        permissions = p,
+                        fileId = candidateId,
+                        isAes128 = isAes,
+                        encryptMetadata = encryptMetadata,
+                    )
+                    val derivedUser = computePdfFileKey(candidatePassword, candidateInfo)
+                    if (verifyPdfUserPassword(derivedUser, candidateInfo)) {
+                        matchedInfo = candidateInfo
+                        matchedKey = derivedUser
+                        break
+                    }
+                    if (candidatePassword.isNotEmpty()) {
+                        val derivedOwner = tryVerifyPdfOwnerPassword(candidatePassword, candidateInfo)
+                        if (derivedOwner != null) {
+                            matchedInfo = candidateInfo
+                            matchedKey = derivedOwner
+                            break
+                        }
+                    }
+                }
+                if (matchedInfo == null || matchedKey == null) {
+                    if (!password.isNullOrEmpty()) {
+                        logPdfDiag("r24 result=WrongPassword v=$v r=$r bits=$lengthBits meta=$encryptMetadata isAes=$isAes hasV2=$hasV2 oLen=${oBytes.size} uLen=${uBytes.size} idLen=${idList.first().size} idCount=${idList.size} p=$p pwSet=true")
+                    }
+                    return if (password.isNullOrEmpty()) PdfExtractResult.PasswordRequired
+                    else PdfExtractResult.WrongPassword
+                }
+                encryptInfo = matchedInfo
+                fileKey = matchedKey
             }
-            val lengthBits = Regex("""/Length\s+(\d+)""").find(encryptDictRaw)?.groupValues?.get(1)?.toIntOrNull()
-                ?: if (r >= 3) 128 else 40
-            val p = Regex("""/P\s+(-?\d+)""").find(encryptDictRaw)?.groupValues?.get(1)?.toIntOrNull() ?: 0
-            val oBytes = extractPdfDictBinaryValue(encryptDictRaw, "/O")
-            val uBytes = extractPdfDictBinaryValue(encryptDictRaw, "/U")
-            val idBytes = extractTrailerFileId(latin1)
-            val isAes = r == 4 && Regex("""/CFM\s*/AESV2""").containsMatchIn(encryptDictRaw)
-            if (r !in 2..4 || oBytes == null || uBytes == null || idBytes == null) {
-                return PdfExtractResult.UnsupportedEncryption(v, r)
-            }
-            encryptInfo = PdfEncryptInfo(
-                objectNumber = encryptRefMatch?.groupValues?.get(1)?.toIntOrNull(),
-                version = v,
-                revision = r,
-                keyLengthBits = lengthBits.coerceIn(40, 128),
-                ownerBytes = oBytes,
-                userBytes = uBytes,
-                permissions = p,
-                fileId = idBytes,
-                isAes128 = isAes,
-            )
-            val candidatePassword = password.orEmpty()
-            val derived = computePdfFileKey(candidatePassword, encryptInfo)
-            val valid = verifyPdfUserPassword(derived, encryptInfo)
-            if (!valid) {
-                return if (password.isNullOrEmpty()) PdfExtractResult.PasswordRequired
-                else PdfExtractResult.WrongPassword
-            }
-            fileKey = derived
         }
 
         // Count pages roughly from /Type /Page (excluding /Pages)
@@ -148,6 +268,7 @@ internal fun extractPdfText(pdfBytes: ByteArray, password: String? = null): PdfE
             if (streamIdx < 0) continue
 
             val dictPart = objBody.substring(0, streamIdx)
+            if (Regex("""/Subtype\s*/Image\b""").containsMatchIn(dictPart)) continue
             val afterKeyword = streamIdx + 6
             val dataStartInObj = when {
                 afterKeyword + 1 < objBody.length && objBody[afterKeyword] == '\r' && objBody[afterKeyword + 1] == '\n' -> afterKeyword + 2
@@ -162,21 +283,60 @@ internal fun extractPdfText(pdfBytes: ByteArray, password: String? = null): PdfE
             // Trim trailing EOL immediately preceding endstream
             if (rawEndOffset > rawStartOffset && pdfBytes[rawEndOffset - 1] == '\n'.code.toByte()) rawEndOffset--
             if (rawEndOffset > rawStartOffset && pdfBytes[rawEndOffset - 1] == '\r'.code.toByte()) rawEndOffset--
+            val length = Regex("""/Length\s+(\d+)\b(?!\s+\d+\s+R)""").find(dictPart)?.groupValues?.get(1)?.toIntOrNull()
+                ?: Regex("""/Length\s+(\d+)\s+\d+\s+R\b""").find(dictPart)?.groupValues?.get(1)?.toIntOrNull()?.let { lenObj ->
+                    objBodyByNum[lenObj]?.trim()?.toIntOrNull()
+                }
+            if (length != null && length in 1..(match.groups[3]!!.range.first + endStreamIdx - rawStartOffset)) {
+                rawEndOffset = rawStartOffset + length
+            }
             if (rawEndOffset <= rawStartOffset) continue
 
             var streamBytes = pdfBytes.copyOfRange(rawStartOffset, rawEndOffset)
 
-            // Decrypt stream if PDF is encrypted
-            if (fileKey != null && encryptInfo != null) {
-                streamBytes = decryptPdfObject(streamBytes, fileKey, objNum, genNum, encryptInfo.isAes128)
-                    ?: return PdfExtractResult.Malformed("Stream decryption failed")
+            // Decrypt stream if PDF is encrypted (skip XRef, Identity crypt filter, and unencrypted Metadata for all revisions)
+            if (fileKey != null) {
+                if (Regex("""/Type\s*/XRef\b""").containsMatchIn(dictPart) ||
+                    Regex("""/Name\s*/Identity\b""").containsMatchIn(dictPart) ||
+                    (!metadata && Regex("""/Type\s*/Metadata\b""").containsMatchIn(dictPart))) continue
+                if (encryptInfo == null) {
+                    if (streamBytes.size < 32 || streamBytes.size % 16 != 0) {
+                        logPdfDiag("stream skip=InvalidR56Len obj=$objNum len=${streamBytes.size}")
+                        continue
+                    }
+                    val decrypted = runCatching {
+                        Cipher.getInstance("AES/CBC/PKCS5Padding").run {
+                            init(Cipher.DECRYPT_MODE, SecretKeySpec(fileKey, "AES"), IvParameterSpec(streamBytes, 0, 16))
+                            doFinal(streamBytes, 16, streamBytes.size - 16)
+                        }
+                    }.getOrNull()
+                    if (decrypted == null) {
+                        logPdfDiag("stream skip=R56DecryptFail obj=$objNum len=${streamBytes.size}")
+                        continue
+                    }
+                    streamBytes = decrypted
+                } else {
+                    val decrypted = decryptPdfObject(streamBytes, fileKey, objNum, genNum, encryptInfo.isAes128)
+                    if (decrypted == null) {
+                        logPdfDiag("stream skip=DecryptFail obj=$objNum isAes=${encryptInfo.isAes128} len=${streamBytes.size}")
+                        continue
+                    }
+                    streamBytes = decrypted
+                }
             }
 
-            // Decompress FlateDecode if flagged
+            // Decompress FlateDecode if flagged (skip broken auxiliary streams instead of aborting the whole PDF)
             val isFlate = Regex("""/Filter\b[\s\S]{0,60}/FlateDecode\b""").containsMatchIn(dictPart)
             if (isFlate) {
-                val inflated = inflateBounded(streamBytes, MAX_STREAM_BYTES)
-                    ?: return PdfExtractResult.TooLarge
+                val inflated = try {
+                    inflateBounded(streamBytes, MAX_STREAM_BYTES)
+                } catch (_: java.util.zip.DataFormatException) {
+                    logPdfDiag("stream skip=FlateDataFormat obj=$objNum")
+                    continue
+                } catch (_: Exception) {
+                    logPdfDiag("stream skip=FlateError obj=$objNum")
+                    continue
+                } ?: return PdfExtractResult.TooLarge
                 totalDecompressed += inflated.size
                 if (totalDecompressed > MAX_TOTAL_DECOMPRESSED_BYTES) return PdfExtractResult.TooLarge
                 streamBytes = inflated
@@ -194,18 +354,20 @@ internal fun extractPdfText(pdfBytes: ByteArray, password: String? = null): PdfE
         }
 
         val extracted = textBlocks.mapNotNull { block ->
-            extractTextFromContentStream(block, cmaps).takeIf { it.isNotBlank() }
+            runCatching { extractTextFromContentStream(block, cmaps) }.getOrNull()?.takeIf { it.isNotBlank() }
         }.joinToString("\n").trim()
 
         if (extracted.count { !it.isWhitespace() } < 20) {
+            logPdfDiag("extract result=ScannedOrImageOnly pages=$pageCount blocks=${textBlocks.size} cmaps=${cmaps.size}")
             return PdfExtractResult.ScannedOrImageOnly
         }
         PdfExtractResult.Success(extracted, pageCount)
     } catch (e: OutOfMemoryError) {
         PdfExtractResult.TooLarge
     } catch (e: Exception) {
+        logPdfDiag("extract result=MalformedException type=${e.javaClass.simpleName}")
         PdfExtractResult.Malformed(e.javaClass.simpleName)
-    }
+    } finally { fileKey?.fill(0) }
 }
 
 private fun inflateBounded(input: ByteArray, limit: Int): ByteArray? {
@@ -240,9 +402,12 @@ private fun padPdfPassword(password: String): ByteArray {
     return out
 }
 
-private fun computePdfFileKey(password: String, info: PdfEncryptInfo): ByteArray {
+private fun computePdfFileKey(password: String, info: PdfEncryptInfo): ByteArray =
+    computePdfFileKeyFromPadded(padPdfPassword(password), info)
+
+private fun computePdfFileKeyFromPadded(paddedPassword: ByteArray, info: PdfEncryptInfo): ByteArray {
     val md5 = MessageDigest.getInstance("MD5")
-    md5.update(padPdfPassword(password))
+    md5.update(paddedPassword, 0, minOf(32, paddedPassword.size))
     md5.update(info.ownerBytes, 0, minOf(32, info.ownerBytes.size))
     val pBytes = byteArrayOf(
         (info.permissions and 0xFF).toByte(),
@@ -252,6 +417,9 @@ private fun computePdfFileKey(password: String, info: PdfEncryptInfo): ByteArray
     )
     md5.update(pBytes)
     md5.update(info.fileId)
+    if (info.revision >= 4 && !info.encryptMetadata) {
+        md5.update(byteArrayOf(0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte()))
+    }
     var hash = md5.digest()
     val keyLen = info.keyLengthBits / 8
     if (info.revision >= 3) {
@@ -260,6 +428,31 @@ private fun computePdfFileKey(password: String, info: PdfEncryptInfo): ByteArray
         }
     }
     return hash.copyOf(keyLen)
+}
+
+// ISO 32000-1 Algorithm 7: authenticate owner password and recover the file encryption key.
+private fun tryVerifyPdfOwnerPassword(password: String, info: PdfEncryptInfo): ByteArray? {
+    if (info.ownerBytes.size < 32) return null
+    val md5 = MessageDigest.getInstance("MD5")
+    var ownerHash = md5.digest(padPdfPassword(password))
+    if (info.revision >= 3) {
+        repeat(50) {
+            ownerHash = md5.digest(ownerHash)
+        }
+    }
+    val ownerKey = ownerHash.copyOf(info.keyLengthBits / 8)
+    val recoveredPaddedUser = if (info.revision == 2) {
+        rc4Transform(ownerKey, info.ownerBytes.copyOf(32))
+    } else {
+        var out = info.ownerBytes.copyOf(32)
+        for (i in 19 downTo 0) {
+            val iterKey = ByteArray(ownerKey.size) { idx -> (ownerKey[idx].toInt() xor i).toByte() }
+            out = rc4Transform(iterKey, out)
+        }
+        out
+    }
+    val derived = computePdfFileKeyFromPadded(recoveredPaddedUser, info)
+    return if (verifyPdfUserPassword(derived, info)) derived else null
 }
 
 private fun rc4Transform(key: ByteArray, data: ByteArray): ByteArray {
@@ -328,16 +521,135 @@ private fun decryptPdfObject(
     }
 }.getOrNull()
 
-private fun extractTrailerFileId(latin1: String): ByteArray? {
-    val idMatch = Regex("""/ID\s*\[\s*<([0-9A-Fa-f]+)>""").find(latin1) ?: return null
-    return hexToBytes(idMatch.groupValues[1])
+private fun extractBalancedPdfDict(text: String, openIndex: Int): String? {
+    if (openIndex < 0 || openIndex + 1 >= text.length || text[openIndex] != '<' || text[openIndex + 1] != '<') return null
+    var depth = 0
+    var i = openIndex
+    while (i < text.length) {
+        when {
+            text[i] == '\\' -> i += 2
+            text[i] == '(' -> {
+                val end = findBalancedPdfLiteralEnd(text, i) ?: return null
+                i = end + 1
+            }
+            i + 1 < text.length && text[i] == '<' && text[i + 1] == '<' -> {
+                depth++
+                i += 2
+            }
+            i + 1 < text.length && text[i] == '>' && text[i + 1] == '>' -> {
+                depth--
+                if (depth == 0) return text.substring(openIndex + 2, i)
+                i += 2
+            }
+            else -> i++
+        }
+    }
+    return null
+}
+
+private fun stripNestedPdfDicts(dict: String): String {
+    val startIdx = dict.indexOf("<<")
+    if (startIdx < 0) return dict
+    val sb = StringBuilder(dict.length)
+    var depth = 0
+    var i = 0
+    while (i < dict.length) {
+        when {
+            dict[i] == '(' && depth == 0 -> {
+                val end = findBalancedPdfLiteralEnd(dict, i)
+                if (end != null) {
+                    sb.append(dict, i, end + 1)
+                    i = end + 1
+                } else {
+                    sb.append(dict[i]); i++
+                }
+            }
+            i + 1 < dict.length && dict[i] == '<' && dict[i + 1] == '<' -> {
+                depth++; i += 2; sb.append(' ')
+            }
+            i + 1 < dict.length && dict[i] == '>' && dict[i + 1] == '>' -> {
+                if (depth > 0) depth--
+                i += 2; sb.append(' ')
+            }
+            depth == 0 -> {
+                sb.append(dict[i]); i++
+            }
+            else -> i++
+        }
+    }
+    return sb.toString()
+}
+
+private fun extractPdfKeyLengthBits(encryptDictRaw: String, revision: Int): Int {
+    val lengthRegex = Regex("""/Length\s+(\d+)\b""")
+    val topLevel = lengthRegex.find(stripNestedPdfDicts(encryptDictRaw))?.groupValues?.get(1)?.toIntOrNull()
+    val rawVal = topLevel ?: lengthRegex.find(encryptDictRaw)?.groupValues?.get(1)?.toIntOrNull()
+    val bits = when {
+        rawVal == null -> if (revision >= 3) 128 else 40
+        rawVal <= 32 -> rawVal * 8
+        else -> rawVal
+    }
+    return (bits.coerceIn(40, 128) / 8) * 8
+}
+
+private fun findBalancedPdfLiteralEnd(text: String, openParenIndex: Int): Int? {
+    if (openParenIndex < 0 || openParenIndex >= text.length || text[openParenIndex] != '(') return null
+    var depth = 1
+    var i = openParenIndex + 1
+    while (i < text.length) {
+        when (text[i]) {
+            '\\' -> i += 2
+            '(' -> { depth++; i++ }
+            ')' -> {
+                depth--
+                if (depth == 0) return i
+                i++
+            }
+            else -> i++
+        }
+    }
+    return null
+}
+
+private fun readPdfStringAt(text: String, startIndex: Int): ByteArray? {
+    var i = startIndex
+    while (i < text.length && text[i].isWhitespace()) i++
+    if (i >= text.length) return null
+    return when (text[i]) {
+        '<' -> {
+            if (i + 1 < text.length && text[i + 1] == '<') return null
+            val close = text.indexOf('>', i + 1)
+            if (close < 0) return null
+            val hex = text.substring(i + 1, close).replace(Regex("""\s+"""), "")
+            if (!Regex("""^[0-9A-Fa-f]*$""").matches(hex)) null else hexToBytes(hex)
+        }
+        '(' -> {
+            val end = findBalancedPdfLiteralEnd(text, i) ?: return null
+            unescapePdfLiteralBytes(text.substring(i + 1, end))
+        }
+        else -> null
+    }
+}
+
+private fun extractAllTrailerFileIds(latin1: String): List<ByteArray> {
+    val all = Regex("""/ID\s*\[""").findAll(latin1).toList().asReversed()
+    val distinct = mutableListOf<ByteArray>()
+    for (match in all) {
+        val id = readPdfStringAt(latin1, match.range.last + 1) ?: continue
+        if (id.isNotEmpty() && distinct.none { it.contentEquals(id) }) {
+            distinct += id
+        }
+    }
+    return distinct
 }
 
 private fun extractPdfDictBinaryValue(dict: String, key: String): ByteArray? {
-    val hexMatch = Regex("""$key\s*<([0-9A-Fa-f\s]+)>""").find(dict)
-    if (hexMatch != null) return hexToBytes(hexMatch.groupValues[1].replace(Regex("""\s+"""), ""))
-    val litMatch = Regex("""$key\s*\(((?:\\.|[^\\)])*)\)""").find(dict) ?: return null
-    return unescapePdfLiteralBytes(litMatch.groupValues[1])
+    val keyRegex = Regex("""${Regex.escape(key)}(?![A-Za-z0-9])""")
+    for (match in keyRegex.findAll(dict)) {
+        val value = readPdfStringAt(dict, match.range.last + 1)
+        if (value != null) return value
+    }
+    return null
 }
 
 private fun hexToBytes(hex: String): ByteArray {
@@ -401,7 +713,9 @@ private fun parseToUnicodeCMap(cmapText: String, target: MutableMap<Int, String>
             var dst = m.groupValues[3].toIntOrNull(16) ?: continue
             if (end - start > 512) continue
             for (code in start..end) {
-                target[code] = String(Character.toChars(dst))
+                if (Character.isValidCodePoint(dst)) {
+                    target[code] = String(Character.toChars(dst))
+                }
                 dst++
             }
         }
@@ -445,44 +759,84 @@ private fun decodeHexPdfString(hex: String, cmap: Map<Int, String>): String {
     }
 }
 
+private data class PdfTextFragment(
+    val x: Double,
+    val y: Double,
+    val seq: Int,
+    val text: String,
+    val positioned: Boolean,
+)
+
+private val pdfTmRegex = Regex("""^(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+Tm\b""")
+private val pdfTdRegex = Regex("""^(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(T[dD])\b""")
+private val pdfTlRegex = Regex("""^(-?\d+(?:\.\d+)?)\s+TL\b""")
+
 private fun extractTextFromContentStream(stream: String, cmap: Map<Int, String>): String {
     val btBlocks = Regex("""\bBT\b([\s\S]*?)\bET\b""")
-    val out = StringBuilder()
-    var lastY: Double? = null
-
-    fun appendLineBreak() {
-        if (out.isNotEmpty() && out.last() != '\n') out.append('\n')
-    }
+    val fragments = mutableListOf<PdfTextFragment>()
+    var seq = 0
+    var hasPositioning = false
+    var leading = 12.0
 
     for (bt in btBlocks.findAll(stream)) {
         val body = bt.groupValues[1]
+        var lineX = 0.0
+        var lineY = 0.0
+        var curX = 0.0
+        var curY = 0.0
+        var blockPositioned = false
+        val blockBuf = StringBuilder()
+
+        fun flushBuf() {
+            val txt = blockBuf.toString()
+            blockBuf.setLength(0)
+            if (txt.isNotBlank()) {
+                fragments += PdfTextFragment(curX, curY, seq++, txt, blockPositioned)
+                // Advance heuristic X for subsequent inline draws without explicit Tm/Td
+                curX += txt.length * 4.5
+            }
+        }
+
         var i = 0
         while (i < body.length) {
             val c = body[i]
             if (c.isWhitespace()) { i++; continue }
 
-            // Check newline / positioning commands: Td, TD, T*, Tm
             val rest = body.substring(i, minOf(body.length, i + 80))
-            val tmMatch = Regex("""^(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+Tm\b""").find(rest)
+            val tlMatch = pdfTlRegex.find(rest)
+            if (tlMatch != null) {
+                leading = tlMatch.groupValues[1].toDoubleOrNull()?.takeIf { it > 0.0 } ?: leading
+                i += tlMatch.value.length
+                continue
+            }
+            val tmMatch = pdfTmRegex.find(rest)
             if (tmMatch != null) {
-                val y = tmMatch.groupValues[6].toDoubleOrNull()
-                if (y != null && lastY != null && kotlin.math.abs(y - lastY!!) > 2.5) {
-                    appendLineBreak()
-                }
-                lastY = y
+                flushBuf()
+                val tx = tmMatch.groupValues[5].toDoubleOrNull() ?: curX
+                val ty = tmMatch.groupValues[6].toDoubleOrNull() ?: curY
+                lineX = tx; lineY = ty; curX = tx; curY = ty
+                blockPositioned = true
+                hasPositioning = true
                 i += tmMatch.value.length
                 continue
             }
-            val tdMatch = Regex("""^(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+T[dD]\b""").find(rest)
+            val tdMatch = pdfTdRegex.find(rest)
             if (tdMatch != null) {
+                flushBuf()
+                val dx = tdMatch.groupValues[1].toDoubleOrNull() ?: 0.0
                 val dy = tdMatch.groupValues[2].toDoubleOrNull() ?: 0.0
-                if (kotlin.math.abs(dy) > 2.0) appendLineBreak()
-                else if (out.isNotEmpty() && !out.last().isWhitespace()) out.append(' ')
+                if (tdMatch.groupValues[3] == "TD" && dy != 0.0) leading = kotlin.math.abs(dy)
+                lineX += dx; lineY += dy; curX = lineX; curY = lineY
+                blockPositioned = true
+                hasPositioning = true
                 i += tdMatch.value.length
                 continue
             }
             if (rest.startsWith("T*") && (rest.length == 2 || !rest[2].isLetter())) {
-                appendLineBreak()
+                flushBuf()
+                lineY -= leading; curX = lineX; curY = lineY
+                blockPositioned = true
+                hasPositioning = true
                 i += 2
                 continue
             }
@@ -508,8 +862,11 @@ private fun extractTextFromContentStream(stream: String, cmap: Map<Int, String>)
                 val txt = String(unescapePdfLiteralBytes(sb.toString()), StandardCharsets.ISO_8859_1)
                 val after = body.substring(j, minOf(body.length, j + 16)).trimStart()
                 if (after.startsWith("Tj") || after.startsWith("'") || after.startsWith("\"")) {
-                    out.append(txt)
-                    if (after.startsWith("'") || after.startsWith("\"")) appendLineBreak()
+                    blockBuf.append(txt)
+                    if (after.startsWith("'") || after.startsWith("\"")) {
+                        flushBuf()
+                        lineY -= leading; curX = lineX; curY = lineY
+                    }
                 }
                 i = j
                 continue
@@ -520,8 +877,11 @@ private fun extractTextFromContentStream(stream: String, cmap: Map<Int, String>)
                     val txt = decodeHexPdfString(body.substring(i + 1, close), cmap)
                     val after = body.substring(close + 1, minOf(body.length, close + 16)).trimStart()
                     if (after.startsWith("Tj") || after.startsWith("'")) {
-                        out.append(txt)
-                        if (after.startsWith("'")) appendLineBreak()
+                        blockBuf.append(txt)
+                        if (after.startsWith("'")) {
+                            flushBuf()
+                            lineY -= leading; curX = lineX; curY = lineY
+                        }
                     }
                     i = close + 1
                     continue
@@ -533,7 +893,7 @@ private fun extractTextFromContentStream(stream: String, cmap: Map<Int, String>)
                     val arrText = body.substring(i + 1, close)
                     val after = body.substring(close + 1, minOf(body.length, close + 16)).trimStart()
                     if (after.startsWith("TJ")) {
-                        out.append(decodeTjArray(arrText, cmap))
+                        blockBuf.append(decodeTjArray(arrText, cmap))
                     }
                     i = close + 1
                     continue
@@ -541,11 +901,47 @@ private fun extractTextFromContentStream(stream: String, cmap: Map<Int, String>)
             }
             i++
         }
-        appendLineBreak()
+        flushBuf()
     }
-    return out.toString()
-        .lines()
-        .map { it.replace(Regex("""[ \t]+"""), " ").trim() }
+
+    if (fragments.isEmpty()) return ""
+    // If the content stream uses explicit Tm/Td coordinates, reconstruct visual rows (Y desc, X asc)
+    // so multi-column Indian bank statement tables merge cleanly into single lines.
+    if (!hasPositioning || fragments.any { !it.positioned }) {
+        val rows = mutableListOf<String>()
+        var currentY: Double? = null
+        val rowBuf = mutableListOf<String>()
+        for (f in fragments) {
+            if (currentY != null && kotlin.math.abs(f.y - currentY) > 2.5 && rowBuf.isNotEmpty()) {
+                rows += rowBuf.joinToString(" ")
+                rowBuf.clear()
+            }
+            rowBuf += f.text
+            currentY = f.y
+        }
+        if (rowBuf.isNotEmpty()) rows += rowBuf.joinToString(" ")
+        return rows.map { it.replace(Regex("""[ \t]+"""), " ").trim() }.filter { it.isNotEmpty() }.joinToString("\n")
+    }
+
+    val sortedByY = fragments.sortedWith(compareByDescending<PdfTextFragment> { it.y }.thenBy { it.x }.thenBy { it.seq })
+    val groupedRows = mutableListOf<MutableList<PdfTextFragment>>()
+    val rowYs = mutableListOf<Double>()
+    for (frag in sortedByY) {
+        val rowIdx = rowYs.indexOfFirst { kotlin.math.abs(it - frag.y) <= 3.0 }
+        if (rowIdx >= 0) {
+            groupedRows[rowIdx] += frag
+        } else {
+            rowYs += frag.y
+            groupedRows += mutableListOf(frag)
+        }
+    }
+    return groupedRows
+        .map { row ->
+            row.sortedWith(compareBy<PdfTextFragment> { it.x }.thenBy { it.seq })
+                .joinToString(" ") { it.text }
+                .replace(Regex("""[ \t]+"""), " ")
+                .trim()
+        }
         .filter { it.isNotEmpty() }
         .joinToString("\n")
 }
@@ -616,7 +1012,7 @@ private fun decodeTjArray(arr: String, cmap: Map<Int, String>): String {
 }
 
 private val stmtDateRegex = Regex(
-    """^(\d{1,2}[/.-]\d{1,2}[/.-]\d{2,4}|\d{1,2}[-\s][A-Za-z]{3}[-\s]\d{2,4})\s+(.+)$"""
+    """^(?:\d{1,3}\s+)?(\d{1,2}[/.-]\d{1,2}[/.-]\d{2,4}|\d{1,2}[-\s][A-Za-z]{3},?[-\s]\d{2,4})\s+(.+)$"""
 )
 private val stmtSummaryExcludeRegex = Regex(
     """\b(?:total\s+(?:amount|amt\.?)\s+due|total\s+dues?|min(?:imum)?\.?\s+(?:amount|amt\.?)\s+due|opening\s+balance|previous\s+(?:statement\s+)?balance|new\s+balance|closing\s+balance|credit\s+limit|available\s+(?:credit\s+)?limit|finance\s+charges?\s+summary|payments?(?:\s*/\s*credits?)?\s+received\s+total|total\s+purchases|statement\s+summary|account\s+summary|reward\s+points\s+summary|page\s+\d+\s+of\s+\d+|transaction\s+date\s+description)\b""",
@@ -631,7 +1027,7 @@ private val stmtRefundRegex = Regex(
     RegexOption.IGNORE_CASE
 )
 private val stmtTrailingAmountRegex = Regex(
-    """([0-9][0-9,]*(?:\.[0-9]{1,2}))\s*(Cr|CR|Dr|DR)?\s*$"""
+    """(?:₹|\bINR\b|\bRs\.?\s*)?([0-9][0-9,]*(?:\.[0-9]{1,2}))\s*(?:\(?\s*(Cr|CR|Dr|DR)\s*\)?)?\s*$"""
 )
 private val stmtFxInlineRegex = Regex(
     """\b(USD|EUR|GBP|AED|SGD|AUD|CAD|JPY)\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)""",
@@ -650,7 +1046,7 @@ private val stmtDateHeaderRegex = Regex(
     RegexOption.IGNORE_CASE
 )
 private val stmtCardSuffixRegex = Regex(
-    """\b(?:card\s*(?:no\.?|number|ending)?|ending\s+in)\s*[:# -]*(?:[X*•]+\s*[- ]*\s*)*(\d{4})\b""",
+    """\b(?:card\s*(?:no\.?|number|ending|statement)?|ending\s+in)\s*[:# -]*(?:[X*•]+\s*[- ]*\s*)*(\d{4})\b""",
     RegexOption.IGNORE_CASE
 )
 
@@ -662,7 +1058,7 @@ private val stmtDateMon2 = DateTimeFormatterBuilder().parseCaseInsensitive()
     .appendPattern("d MMM uu").toFormatter(Locale.ENGLISH).withResolverStyle(ResolverStyle.STRICT)
 
 private fun parseStatementDate(raw: String): LocalDate? {
-    val t = raw.trim()
+    val t = raw.replace(",", "").trim()
     return when {
         Regex("""^\d{1,2}[/.-]\d{1,2}[/.-]\d{4}$""").matches(t) ->
             runCatching { LocalDate.parse(t.replace('-', '/').replace('.', '/'), stmtDateSlash4) }.getOrNull()

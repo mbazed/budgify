@@ -323,4 +323,18 @@ class MailParserTest {
         assertNotNull(res.parseError)
         assertNull(res.transactions.firstOrNull())
     }
+
+    @Test fun doesNotMisclassifyPurchaseAsBillsFromBankBoilerplate() {
+        val email = plainEmail(
+            id = "cat1",
+            subject = "Axis Bank Credit Card Alert",
+            body = "INR 1,299.00 spent on Axis Bank Credit Card ending 1234 at Amazon on 20/12/2026. Pay your credit card bill on time via Axis Bank Limited.",
+            from = "alerts@axis.bank.in",
+        )
+        val res = extractEmailTransactions(email)
+        assertTrue(res.isFinancial)
+        val item = res.transactions.single()
+        assertEquals("Amazon", item.displayName)
+        assertEquals("Shopping", item.category)
+    }
 }

@@ -60,6 +60,18 @@ class CategorizerTest {
         assertEquals("Food", inferExpenseCategory("VanauraOrganics"))
         assertEquals("Card Bill Payment", cleanMerchantDisplayName("BIL*INFT*FLP5"))
         assertEquals("CRED", cleanMerchantDisplayName("Dreamplug Technologies"))
+        assertEquals("Zudio", cleanMerchantDisplayName("Zudio A Unit Of Trent"))
+        assertEquals("Shopping", inferExpenseCategory("Zudio"))
+        assertEquals("BookMyShow", cleanMerchantDisplayName("Big Tree Entertainment PR"))
+        assertEquals("BookMyShow", cleanMerchantDisplayName("Book MY Show Smart G"))
+        assertEquals("Entertainment", inferExpenseCategory("BookMyShow"))
+        assertEquals("Ticketnew", cleanMerchantDisplayName("Orbgen Technologies"))
+        assertEquals("Entertainment", inferExpenseCategory("Ticketnew"))
+        assertEquals("Wonderla", cleanMerchantDisplayName("Wonderlaholidayslimi"))
+        assertEquals("Entertainment", inferExpenseCategory("Wonderla"))
+        assertEquals("Entertainment", inferExpenseCategory("Codashop"))
+        assertEquals("EaseMyTrip", cleanMerchantDisplayName("EasyTripPlannersLim"))
+        assertEquals("Food", inferExpenseCategory(cleanMerchantDisplayName("Zepto Marketplace Private")))
     }
 
     @Test fun detectsMerchantAndBankBrandsForIconography() {
@@ -78,5 +90,17 @@ class CategorizerTest {
         assertEquals(BankBrand.BOB, detectBankBrand("BOBONE refund"))
         assertEquals(BankBrand.SLICE, detectBankBrand("SLCBNK UPI"))
         assertNull(detectBankBrand("Talk At Tea"))
+    }
+
+    @Test fun classifiesNewRecurringOtherExpensesCleanly() {
+        assertEquals("BookMyShow", cleanMerchantDisplayName("Bookmyshowsmartg"))
+        assertEquals("Entertainment", inferExpenseCategory("Bookmyshowsmartg"))
+        assertEquals("Flipkart", cleanMerchantDisplayName("Flipkartpayments"))
+        assertEquals("Shopping", inferExpenseCategory("Flipkartpayments"))
+        assertEquals("MediBuddy", cleanMerchantDisplayName("Medibuddy Phasorz Tec"))
+        assertEquals("Health", inferExpenseCategory("Medibuddy Phasorz Tec"))
+        assertEquals("Bills", inferExpenseCategory("SERVARICA* SERVARICA.C"))
+        assertEquals("Bills", inferExpenseCategory("Google"))
+        assertEquals("Bills", inferExpenseCategory("Gst"))
     }
 }

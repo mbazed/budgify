@@ -40,9 +40,11 @@ data class CloudVersion(@PrimaryKey val id: String, val revision: Long)
 @Dao
 abstract class Ledger {
     @Transaction
-    open suspend fun addMailIfAbsent(entry: Entry, receipt: SmsReceipt? = null) {
-        if (receipt != null && claimSms(receipt) == -1L) return
-        if (find(entry.id) == null && version(entry.id) == null && pending().none { it.entryId == entry.id }) save(entry)
+    open suspend fun addMailIfAbsent(entry: Entry, receipt: SmsReceipt? = null): Boolean {
+        if (receipt != null && claimSms(receipt) == -1L) return false
+        if (find(entry.id) != null || version(entry.id) != null || pending().any { it.entryId == entry.id }) return false
+        save(entry)
+        return true
     }
 
     @Transaction
@@ -56,6 +58,11 @@ abstract class Ledger {
             save(entry)
         }
         if (matchedSmsReviewIds.isNotEmpty()) {
+            for (matchedId in matchedSmsReviewIds) {
+                if (matchedId != entry.id) {
+                    find(matchedId)?.let { existingEst -> remove(existingEst) }
+                }
+            }
             dismissSmsReviews(matchedSmsReviewIds)
         }
     }
@@ -71,6 +78,8 @@ abstract class Ledger {
     abstract fun observe(): Flow<List<Entry>>
     @Query("SELECT * FROM entries ORDER BY day DESC, created DESC")
     abstract suspend fun allEntries(): List<Entry>
+    @Query("SELECT COUNT(*) FROM pending_changes")
+    abstract fun pendingCount(): Flow<Int>
     @Query("SELECT * FROM pending_changes ORDER BY entryId")
     abstract suspend fun pending(): List<PendingChange>
     @Query("SELECT * FROM entries WHERE id = :id")
@@ -202,7 +211,55 @@ abstract class Ledger {
             }
         }
 
+        // Step E: Remove exact cross-channel SMS-vs-Email duplicates (never collapses two same-channel repeat spends)
+        val mailEntryIds = acceptedReceipts()
+            .filter { it.sourceId.startsWith("mail:") || it.sourceId.startsWith("stmt:") }
+            .mapTo(hashSetOf()) { java.util.UUID.nameUUIDFromBytes(it.sourceId.toByteArray(Charsets.UTF_8)).toString() }
+        val genericMailSender = Regex("""^(?:Axis(?:\s+Bank(?:\s+Alerts)?)?|HDFC(?:\s+Bank)?|ICICI(?:\s+Bank)?|SBI(?:\s+Card)?|Kotak|Email)$""", RegexOption.IGNORE_CASE)
+        if (mailEntryIds.isNotEmpty()) {
+            val nonMail = all.filter { it.id !in removedIds && it.id !in mailEntryIds }
+            for (mailEntry in all.filter { it.id !in removedIds && it.id in mailEntryIds }) {
+                val matchingSms = nonMail.firstOrNull { sms ->
+                    sms.id !in removedIds &&
+                        sms.paise == mailEntry.paise &&
+                        sms.kind == mailEntry.kind &&
+                        daysApart(sms, mailEntry) <= 1L &&
+                        (
+                            genericMailSender.matches(mailEntry.name.trim()) ||
+                                genericUpiPlaceholder.matches(sms.name.trim()) ||
+                                normalizedToken(sms.name) == normalizedToken(mailEntry.name)
+                            )
+                } ?: continue
+                // Keep the richer merchant name if SMS had a generic placeholder (e.g. "HDFCBK UPI").
+                if (genericUpiPlaceholder.matches(matchingSms.name.trim()) &&
+                    !genericMailSender.matches(mailEntry.name.trim())
+                ) {
+                    val enriched = matchingSms.copy(name = mailEntry.name, category = mailEntry.category)
+                    save(enriched)
+                    val idx = all.indexOfFirst { it.id == matchingSms.id }
+                    if (idx >= 0) all[idx] = enriched
+                }
+                remove(mailEntry)
+                removedIds += mailEntry.id
+                changed++
+            }
+        }
+
+        changed += recategorizeOtherExpenses()
         return changed
+    }
+
+    open suspend fun recategorizeOtherExpenses(): Int {
+        var updatedCount = 0
+        for (entry in allEntries()) {
+            if (entry.kind != "Expense" || entry.category != "Other") continue
+            val newCategory = inferExpenseCategory(entry.name)
+            if (newCategory != "Other") {
+                save(entry.copy(category = newCategory))
+                updatedCount++
+            }
+        }
+        return updatedCount
     }
     @Query("DELETE FROM entries WHERE id = :id AND NOT EXISTS (SELECT 1 FROM pending_changes WHERE entryId = :id)")
     protected abstract suspend fun removeSynced(id: String)

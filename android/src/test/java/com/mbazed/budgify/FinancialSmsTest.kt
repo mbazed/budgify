@@ -174,7 +174,7 @@ class FinancialSmsTest {
             "EXCARD", day,
             "That's a hit! USD 5.00 spent at Google*svcs1234 with your Example One Credit Card xxXX1234."
         )
-        assertEquals(ReviewDraft("Google*svcs1234", 0L, "Expense", "Other", day), foreign)
+        assertEquals(ReviewDraft("Google*svcs1234", 0L, "Expense", "Bills", day), foreign)
 
         val loyalty = suggestReviewDraft(
             "LOYALTY", day,

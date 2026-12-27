@@ -141,7 +141,11 @@ object MailMatchPlanner {
                 val exactAlreadyBilled = normalizeCurrency(existing.currency) == baseCurrency &&
                     existing.paise == mail.paise &&
                     closeDate && suffixOk && (sameRef || merchantHit)
-                exactAlreadyBilled || (
+                val isEstimatedFx = normalizeCurrency(existing.currency) == baseCurrency &&
+                    existing.merchant.contains("($origCurrency ", ignoreCase = true) &&
+                    existing.merchant.contains("est.)", ignoreCase = true) &&
+                    closeDate && merchantHit
+                exactAlreadyBilled || isEstimatedFx || (
                     normalizeCurrency(existing.currency) == origCurrency &&
                         (sameRef || (closeDate && suffixOk && merchantHit))
                     )
@@ -311,7 +315,8 @@ object MailMatchPlanner {
         currency.trim().uppercase()
 
     private fun normalizeMerchant(merchant: String): String {
-        val cleaned = cleanMerchantDisplayName(merchant).ifBlank { merchant }
+        val withoutEst = merchant.replace(Regex("""\s*\([A-Z]{3}\s+[0-9.,]+\s+est\.\)""", RegexOption.IGNORE_CASE), "")
+        val cleaned = cleanMerchantDisplayName(withoutEst).ifBlank { withoutEst }
         return cleaned.trim().lowercase().replace(Regex("[^a-z0-9]+"), " ").trim()
     }
 

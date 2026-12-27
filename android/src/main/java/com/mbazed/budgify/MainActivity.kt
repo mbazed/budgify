@@ -24,8 +24,11 @@ import androidx.compose.ui.unit.*
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -33,6 +36,15 @@ import androidx.compose.animation.scaleIn
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.background
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.foundation.shape.RoundedCornerShape
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.catch
@@ -113,15 +125,51 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val initialTheme = ThemePrefs.loadThemeId(applicationContext)
+        val initialMode = ThemePrefs.loadMode(applicationContext)
+        val isColdStart = savedInstanceState == null
+        val systemDarkInit = (resources.configuration.uiMode and
+            android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
+            android.content.res.Configuration.UI_MODE_NIGHT_YES
+        val initLight = resolveIsLight(initialTheme, initialMode, systemDarkInit)
         enableEdgeToEdge(
-            statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
-            navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+            statusBarStyle = if (initLight) SystemBarStyle.light(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT)
+            else SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+            navigationBarStyle = if (initLight) SystemBarStyle.light(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT)
+            else SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
         )
         captureCallback(intent)
         val cloud = Cloud(applicationContext)
+        LedgerJobs.configureMail(this)
         if (cloud.ledgerLocked) LedgerJobs.cancelCloudAndImport(this)
-        else if (SmsImport.allowed(this)) LedgerJobs.scheduleImport(this)
+        else if (SmsImport.allowed(this)) {
+            // The scheduler may deliver the first periodic job immediately. Let cold startup settle.
+            val app = applicationContext
+            val store = accountScope(app)
+            window.decorView.postDelayed({
+                if (accountScope(app) == store && SmsImport.allowed(app)) LedgerJobs.scheduleImport(app)
+            }, 15_000L)
+        }
         setContent {
+            var themeId by remember { mutableStateOf(initialTheme) }
+            var appearanceMode by remember { mutableStateOf(initialMode) }
+            var showSplash by remember { mutableStateOf(isColdStart) }
+            val systemDark = isSystemInDarkTheme()
+            val resolvedLight = resolveIsLight(themeId, appearanceMode, systemDark)
+            LaunchedEffect(resolvedLight) {
+                enableEdgeToEdge(
+                    statusBarStyle = if (resolvedLight) {
+                        SystemBarStyle.light(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT)
+                    } else {
+                        SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+                    },
+                    navigationBarStyle = if (resolvedLight) {
+                        SystemBarStyle.light(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT)
+                    } else {
+                        SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+                    }
+                )
+            }
             var ledgerLocked by remember { mutableStateOf(cloud.ledgerLocked) }
             var current by remember { mutableStateOf(accountScope(applicationContext)) }
             val prefs = getSharedPreferences("cloud", MODE_PRIVATE)
@@ -131,6 +179,7 @@ class MainActivity : ComponentActivity() {
                     if (next != current || ledgerLocked != cloud.ledgerLocked) {
                         callback = null
                         LedgerJobs.cancelCloudAndImport(this@MainActivity)
+                        LedgerJobs.configureMail(this@MainActivity)
                         current = next
                         ledgerLocked = cloud.ledgerLocked
                         if (!ledgerLocked) {
@@ -142,39 +191,57 @@ class MainActivity : ComponentActivity() {
                 prefs.registerOnSharedPreferenceChangeListener(listener)
                 onDispose { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
             }
-            androidx.compose.runtime.key(current.database, ledgerLocked) {
-            MaterialTheme(colorScheme = appColors, typography = appType) {
-                if (ledgerLocked) {
-                    LockedLedger(
-                        cloud = cloud,
-                        callback = callback,
-                        clearCallback = { callback = null },
-                        onUnlocked = {
-                            ledgerLocked = cloud.ledgerLocked
-                            if (!ledgerLocked) {
-                                LedgerJobs.scheduleSync(this@MainActivity)
-                                if (SmsImport.allowed(this@MainActivity)) {
-                                    LedgerJobs.scheduleImport(this@MainActivity)
-                                }
+            val reducedMotion = rememberSystemReducedMotion(resumeTick)
+            CompositionLocalProvider(LocalReducedMotion provides reducedMotion) {
+                BudgifyTheme(themeId = themeId, mode = appearanceMode, typography = appType) {
+                    LiquidBackdrop(Modifier.fillMaxSize()) {
+                        androidx.compose.runtime.key(current.database, ledgerLocked) {
+                            if (ledgerLocked) {
+                                LockedLedger(
+                                    cloud = cloud,
+                                    callback = callback,
+                                    clearCallback = { callback = null },
+                                    onUnlocked = {
+                                        ledgerLocked = cloud.ledgerLocked
+                                        if (!ledgerLocked) {
+                                            LedgerJobs.scheduleSync(this@MainActivity)
+                                            if (SmsImport.allowed(this@MainActivity)) {
+                                                LedgerJobs.scheduleImport(this@MainActivity)
+                                            }
+                                        }
+                                    }
+                                )
+                            } else {
+                                Home(
+                                    ledger = remember { database.ledger() },
+                                    cloud = cloud,
+                                    callback = callback,
+                                    resumeTick = resumeTick,
+                                    themeId = themeId,
+                                    appearanceMode = appearanceMode,
+                                    onSelectTheme = { next ->
+                                        themeId = next
+                                        ThemePrefs.saveThemeId(applicationContext, next)
+                                    },
+                                    onSelectMode = { next ->
+                                        appearanceMode = next
+                                        ThemePrefs.saveMode(applicationContext, next)
+                                    },
+                                    clearCallback = { callback = null },
+                                    onSignedOut = {
+                                        LedgerJobs.cancelCloudAndImport(this@MainActivity)
+                                        ledgerLocked = cloud.ledgerLocked
+                                    }
+                                )
                             }
                         }
-                    )
-                } else {
-                    Home(
-                        ledger = remember { database.ledger() },
-                        cloud = cloud,
-                        callback = callback,
-                        resumeTick = resumeTick,
-                        clearCallback = { callback = null },
-                        onSignedOut = {
-                            LedgerJobs.cancelCloudAndImport(this@MainActivity)
-                            ledgerLocked = cloud.ledgerLocked
+                        if (showSplash && !reducedMotion) {
+                            SplashRevealOverlay(onFinished = { showSplash = false })
                         }
-                    )
+                    }
                 }
             }
         }
-    }
     }
     private val database get() = Store.open(applicationContext)
 }
@@ -224,7 +291,7 @@ private fun LockedLedger(
         }
     }
 
-    CloudScreen(
+    ProfileScreen(
         signedIn = false, busy = busy, useEmail = useEmail, email = email,
         message = message, error = error, progress = progress,
         close = {}, onEmail = { email = it }, signOut = {}, locked = true, account = cloud,
@@ -282,9 +349,27 @@ private fun LockedLedger(
                             message = "Open the sign-in link on this phone."
                         }
                         else -> {
-                            val url = cloud.googleSignInUrl()
-                            context.startActivity(Intent(Intent.ACTION_VIEW, url))
-                            message = "Finish signing in in your browser."
+                            var fallbackToBrowser = BuildConfig.GOOGLE_CLIENT.isEmpty()
+                            if (!fallbackToBrowser) {
+                                try {
+                                    cloud.nativeSignIn(context)
+                                    if (cloud.ledgerLocked) {
+                                        error = true
+                                        message = "Please sign in with the same account linked to this ledger."
+                                    } else onUnlocked()
+                                } catch (cancellation: CancellationException) {
+                                    throw cancellation
+                                } catch (_: androidx.credentials.exceptions.GetCredentialCancellationException) {
+                                    // User dismissed picker; stay on screen without opening browser.
+                                } catch (_: Exception) {
+                                    fallbackToBrowser = true
+                                }
+                            }
+                            if (fallbackToBrowser) {
+                                val url = cloud.googleSignInUrl()
+                                context.startActivity(Intent(Intent.ACTION_VIEW, url))
+                                message = "Finish signing in in your browser."
+                            }
                         }
                     }
                 } catch (cancellation: CancellationException) {
@@ -302,11 +387,74 @@ private fun LockedLedger(
 }
 
 @Composable
+private fun SplashRevealOverlay(onFinished: () -> Unit) {
+    val palette = LocalBudgifyPalette.current
+    val logoScale = remember { Animatable(0.84f) }
+    val logoAlpha = remember { Animatable(0f) }
+    val sheen = remember { Animatable(-0.5f) }
+    val overlayAlpha = remember { Animatable(1f) }
+    LaunchedEffect(Unit) {
+        launch { logoScale.animateTo(1f, tween(280, easing = FastOutSlowInEasing)) }
+        launch { logoAlpha.animateTo(1f, tween(220, easing = FastOutSlowInEasing)) }
+        sheen.animateTo(1.5f, tween(340, easing = FastOutSlowInEasing))
+        overlayAlpha.animateTo(0f, tween(220, easing = FastOutSlowInEasing))
+        onFinished()
+    }
+    Box(
+        Modifier
+            .fillMaxSize()
+            .graphicsLayer { alpha = overlayAlpha.value }
+            .background(palette.backdropBase),
+        contentAlignment = Alignment.Center
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+            modifier = Modifier.graphicsLayer {
+                scaleX = logoScale.value
+                scaleY = logoScale.value
+                alpha = logoAlpha.value
+            }
+        ) {
+            Box(
+                Modifier
+                    .clip(RoundedCornerShape(22.dp))
+                    .drawWithContent {
+                        drawContent()
+                        val sx = size.width * sheen.value
+                        drawRect(
+                            Brush.linearGradient(
+                                listOf(Color.Transparent, Color.White.copy(alpha = 0.34f), Color.Transparent),
+                                start = Offset(sx - size.width * 0.35f, 0f),
+                                end = Offset(sx + size.width * 0.35f, size.height)
+                            )
+                        )
+                    }
+            ) {
+                BudgifyLogoMark(size = 76.dp)
+            }
+            Text(
+                "Budgify",
+                color = palette.textPrimary,
+                style = MaterialTheme.typography.headlineSmall.copy(
+                    fontWeight = FontWeight.ExtraBold,
+                    letterSpacing = (-0.6).sp
+                )
+            )
+        }
+    }
+}
+
+@Composable
 private fun Home(
     ledger: Ledger,
     cloud: Cloud,
     callback: Uri?,
     resumeTick: Int,
+    themeId: BudgifyThemeId,
+    appearanceMode: AppearanceMode,
+    onSelectTheme: (BudgifyThemeId) -> Unit,
+    onSelectMode: (AppearanceMode) -> Unit,
     clearCallback: () -> Unit,
     onSignedOut: () -> Unit
 ) {
@@ -333,15 +481,15 @@ private fun Home(
     var smsError by remember { mutableStateOf(false) }
     var examplesBusy by remember { mutableStateOf(false) }
     val importPrefs = remember(context) { context.getSharedPreferences(accountScope(context).imports, android.content.Context.MODE_PRIVATE) }
-    var initialScanDone by remember { mutableStateOf(SmsImport.hasCompletedScan(context)) }
+    var smsDismissed by remember(importPrefs) { mutableStateOf(importPrefs.getBoolean("sms_dismissed", false)) }
+    fun dismissSmsOffer(dismissed: Boolean = true) {
+        smsDismissed = dismissed
+        importPrefs.edit().putBoolean("sms_dismissed", dismissed).apply()
+    }
     var everEnabled by remember { mutableStateOf(SmsImport.everEnabled(context)) }
     DisposableEffect(importPrefs) {
         val listener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
             when (key) {
-                SmsImport.PREF_INITIAL_SCAN_DONE, SmsImport.PREF_LAST_SMS_ID -> {
-                    initialScanDone = SmsImport.hasCompletedScan(context)
-                    everEnabled = SmsImport.everEnabled(context)
-                }
                 SmsImport.PREF_EVER_ENABLED -> everEnabled = SmsImport.everEnabled(context)
                 SmsImport.PREF_ENABLED -> smsEnabled = SmsImport.allowed(context)
             }
@@ -354,9 +502,9 @@ private fun Home(
     ) { grants ->
         val read = grants[android.Manifest.permission.READ_SMS] == true
         SmsImport.setEnabled(context, read)
-        smsEnabled = read
+        dismissSmsOffer(!read)
+        smsEnabled = SmsImport.allowed(context)
         everEnabled = SmsImport.everEnabled(context)
-        initialScanDone = SmsImport.hasCompletedScan(context)
         smsError = !read
         smsMessage = when {
             !read -> "SMS access was not granted. Check Budgify’s permissions in Android Settings."
@@ -367,6 +515,8 @@ private fun Home(
     }
     fun hasSmsPermission(): Boolean = context.checkSelfPermission(android.Manifest.permission.READ_SMS) ==
         android.content.pm.PackageManager.PERMISSION_GRANTED
+    var gmailScreen by rememberSaveable { mutableStateOf(false) }
+    var appearanceScreen by rememberSaveable { mutableStateOf(false) }
     var settingsScreen by rememberSaveable { mutableStateOf(false) }
     var offerSms by rememberSaveable { mutableStateOf(false) }
     fun changeSms(enabled: Boolean) {
@@ -376,12 +526,13 @@ private fun Home(
             smsPermissions.launch(arrayOf(android.Manifest.permission.READ_SMS, android.Manifest.permission.RECEIVE_SMS))
         } else {
             SmsImport.setEnabled(context, enabled)
-            smsEnabled = enabled
+            if (enabled) dismissSmsOffer(false)
+            smsEnabled = SmsImport.allowed(context)
             everEnabled = SmsImport.everEnabled(context)
             smsMessage = if (enabled) "Inbox scan scheduled." else "SMS import paused."
         }
     }
-    val smsPaused = !smsEnabled && everEnabled
+    val smsRevoked = !smsEnabled && importPrefs.getBoolean(SmsImport.PREF_ENABLED, false)
     var cloudScreen by rememberSaveable { mutableStateOf(false) }
     var signedIn by remember { mutableStateOf(cloud.signedIn) }
     var busy by remember { mutableStateOf(false) }
@@ -431,7 +582,6 @@ private fun Home(
     LaunchedEffect(resumeTick, signedIn) {
         if (resumeTick == 0) return@LaunchedEffect
         smsEnabled = SmsImport.allowed(context)
-        initialScanDone = SmsImport.hasCompletedScan(context)
         everEnabled = SmsImport.everEnabled(context)
         if (!signedIn || callback != null || busy) return@LaunchedEffect
         try {
@@ -457,8 +607,11 @@ private fun Home(
         editor != null -> "editor"
         cloudScreen -> "cloud"
         smsScreen -> "sms"
+        gmailScreen && signedIn -> "gmail"
+        appearanceScreen -> "appearance"
         settingsScreen -> "settings"
-        !signedIn && !guestDismissed && all != null && all!!.isEmpty() && callback == null -> "welcome"
+        !signedIn && !guestDismissed && all == null && !ledgerFailed && callback == null -> "opening"
+        !signedIn && !guestDismissed && all?.isEmpty() == true && callback == null -> "welcome"
         else -> "dashboard"
     }
     CompositionLocalProvider(LocalReducedMotion provides reducedMotion) {
@@ -478,6 +631,7 @@ private fun Home(
         label = "ScreenRoute"
     ) { route ->
     when (route) {
+        "opening" -> Box(Modifier.fillMaxSize())
         "editor" -> {
             val original = editor ?: return@AnimatedContent
             val reviewSourceId = pendingReviewSourceId
@@ -519,7 +673,7 @@ private fun Home(
                     }, isNew = reviewSourceId != null || original.paise == 0L)
             }
         }
-        "cloud", "welcome" -> CloudScreen(
+        "cloud", "welcome" -> ProfileScreen(
             account = cloud, signedIn = signedIn, busy = busy, useEmail = useEmail, email = email,
             message = cloudMessage, error = cloudError, progress = cloudProgress,
             close = { cloudScreen = false }, onEmail = { email = it },
@@ -613,9 +767,26 @@ private fun Home(
                                 cloudMessage = "Open the sign-in link on this phone."
                             }
                             else -> {
-                                val url = cloud.googleSignInUrl()
-                                context.startActivity(Intent(Intent.ACTION_VIEW, url))
-                                cloudMessage = "Finish signing in in your browser."
+                                var fallbackToBrowser = BuildConfig.GOOGLE_CLIENT.isEmpty()
+                                if (!fallbackToBrowser) {
+                                    try {
+                                        cloud.nativeSignIn(context)
+                                        signedIn = cloud.signedIn
+                                        cloudScreen = false
+                                        LedgerJobs.scheduleSync(context)
+                                    } catch (cancellation: CancellationException) {
+                                        throw cancellation
+                                    } catch (_: androidx.credentials.exceptions.GetCredentialCancellationException) {
+                                        // User dismissed picker; stay on screen without opening browser.
+                                    } catch (_: Exception) {
+                                        fallbackToBrowser = true
+                                    }
+                                }
+                                if (fallbackToBrowser) {
+                                    val url = cloud.googleSignInUrl()
+                                    context.startActivity(Intent(Intent.ACTION_VIEW, url))
+                                    cloudMessage = "Finish signing in in your browser."
+                                }
                             }
                         }
                     } catch (cancellation: CancellationException) {
@@ -701,26 +872,29 @@ private fun Home(
             },
             notice = notice
         )
+        "gmail" -> GmailScreen(cloud) { gmailScreen = false }
+        "appearance" -> AppearanceScreen(
+            selectedTheme = themeId,
+            selectedMode = appearanceMode,
+            onSelectTheme = onSelectTheme,
+            onSelectMode = onSelectMode,
+            close = { appearanceScreen = false }
+        )
         "settings" -> SettingsScreen(
+            cloud = cloud, ledger = ledger, openGmail = { gmailScreen = true },
             smsEnabled = smsEnabled, signedIn = signedIn, reviewCount = smsReviews?.size ?: 0,
             close = { settingsScreen = false }, changeSms = { if (it) offerSms = true else changeSms(false) },
             openReview = { smsScreen = true }, openCloud = { cloudScreen = true },
-            smsMessage = smsMessage, smsError = smsError
+            smsMessage = smsMessage, smsError = smsError,
+            openAppearance = { appearanceScreen = true },
+            appearanceSummary = "${themeId.displayName} · ${appearanceMode.label}"
         )
         else -> Dashboard(
             month, rows, all == null, ledgerFailed, dashboardList,
-            smsEnabled = smsEnabled,
-            smsPaused = smsPaused,
-            smsScanDone = initialScanDone,
-            smsMessage = smsMessage,
-            smsError = smsError,
-            onSmsAction = {
-                when {
-                    smsEnabled -> settingsScreen = true
-                    smsPaused && hasSmsPermission() -> changeSms(true)
-                    else -> offerSms = true
-                }
-            },
+            showSmsBanner = !smsEnabled && !smsDismissed && (!everEnabled || smsRevoked),
+            smsRevoked = smsRevoked,
+            onSmsLater = { dismissSmsOffer() },
+            onSmsAction = { offerSms = true },
             changeMonth = { monthKey = it.toString() },
             openSettings = { settingsScreen = true },
             retryLoad = {
@@ -743,10 +917,12 @@ private fun Home(
     }
     }
 
+    fun declineSms() {
+        offerSms = false
+        dismissSmsOffer()
+    }
     if (offerSms && !cloudScreen) LiquidGlassDialog(
-        onDismissRequest = {
-            offerSms = false
-        },
+        onDismissRequest = ::declineSms,
         title = "Automatically track payments?",
         icon = { FeatureBadge("sms", MaterialTheme.colorScheme.primary) },
         content = {
@@ -758,12 +934,10 @@ private fun Home(
         },
         actions = {
             TextButton(
-                onClick = {
-                    offerSms = false
-                },
+                onClick = ::declineSms,
                 modifier = Modifier.heightIn(min = 48.dp)
             ) { Text("Not now") }
-            Button(onClick = { changeSms(true) }, modifier = Modifier.heightIn(min = 48.dp)) {
+            LiquidActionPill(onClick = { changeSms(true) }, modifier = Modifier.heightIn(min = 48.dp)) {
                 Text("Allow SMS access")
             }
         }
@@ -781,9 +955,9 @@ private fun Home(
                     color = MaterialTheme.colorScheme.primary
                 )
                 Surface(
-                    shape = androidx.compose.foundation.shape.RoundedCornerShape(14.dp),
-                    color = Color.White.copy(alpha = 0.06f),
-                    border = androidx.compose.foundation.BorderStroke(1.dp, Color.White.copy(alpha = 0.14f))
+                    shape = RoundedCornerShape(14.dp),
+                    color = LocalBudgifyPalette.current.glassSubtleFill,
+                    border = androidx.compose.foundation.BorderStroke(0.9.dp, LocalBudgifyPalette.current.divider)
                 ) {
                     Text(
                         detail.body ?: "Original SMS is no longer available on this phone.",
@@ -819,7 +993,7 @@ private fun Home(
                     },
                     modifier = Modifier.heightIn(min = 48.dp)
                 ) { Text("Dismiss") }
-                Button(
+                LiquidActionPill(
                     onClick = {
                         reviewingDetail = null
                         editingError = ""

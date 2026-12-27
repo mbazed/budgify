@@ -45,6 +45,21 @@ internal fun resolveSessionExpiry(expiresAt: Long?, expiresIn: Long?, nowEpochSe
 internal fun shouldLockLocalLedger(owner: String?, hasStoredSession: Boolean): Boolean =
     !owner.isNullOrBlank() && !hasStoredSession
 
+internal fun buildUnlockHintsMetadata(profile: UnlockHintsProfile?): JSONObject = JSONObject()
+    .put("budgify_hint_name", profile?.cardName?.trim()?.take(80).orEmpty())
+    .put("budgify_hint_dob", profile?.dobDdMmYyyy?.filter(Char::isDigit)?.take(8).orEmpty())
+    .put("budgify_hint_last4", profile?.cardLast4?.filter(Char::isDigit)?.takeLast(4).orEmpty())
+
+internal fun extractUnlockHintsFromUser(user: JSONObject?): UnlockHintsProfile? {
+    val data = user?.optJSONObject("user_metadata") ?: return null
+    val p = UnlockHintsProfile(
+        cardName = data.optString("budgify_hint_name").trim().take(80),
+        dobDdMmYyyy = data.optString("budgify_hint_dob").filter(Char::isDigit).take(8),
+        cardLast4 = data.optString("budgify_hint_last4").filter(Char::isDigit).takeLast(4),
+    )
+    return p.takeUnless { it.isEmpty }
+}
+
 internal class Cloud(context: Context) {
     companion object { private val sessionMutex = Mutex() }
 
@@ -255,6 +270,12 @@ internal class Cloud(context: Context) {
                 .putString("owner", owner).remove("verifier")
             storeSecret("session", session.toString(), edit)
         }
+        extractUnlockHintsFromUser(session.optJSONObject("user"))?.let { hints ->
+            val vault = StatementUnlockProfile(app)
+            if (runCatching { vault.readProfile() }.getOrNull() == null) {
+                runCatching { vault.saveProfile(hints) }
+            }
+        }
     }
 
     val guestAvailable get() = accountScope(app).legacy == null
@@ -285,6 +306,17 @@ internal class Cloud(context: Context) {
         }
     }
 
+    suspend fun providerLabel(): String = sessionMutex.withLock {
+        withContext(Dispatchers.IO) {
+            val user = JSONObject(secret("session") ?: return@withContext "Account").getJSONObject("user")
+            when (user.optJSONObject("app_metadata")?.optString("provider")) {
+                "google" -> "Google"
+                "email" -> "Email"
+                else -> "Account"
+            }
+        }
+    }
+
     suspend fun profile(name: String? = null): Pair<String, String> = sessionMutex.withLock {
         withContext(Dispatchers.IO) {
             var session = JSONObject(secret("session") ?: throw CloudException("Sign in first."))
@@ -301,6 +333,27 @@ internal class Cloud(context: Context) {
             }
             val data = user.optJSONObject("user_metadata")
             user.optString("email") to (data?.optString("budgify_name")?.ifBlank { data.optString("full_name") }.orEmpty())
+        }
+    }
+
+    internal suspend fun syncUnlockHints(profile: UnlockHintsProfile? = null, clear: Boolean = false): UnlockHintsProfile? = sessionMutex.withLock {
+        withContext(Dispatchers.IO) {
+            var session = JSONObject(secret("session") ?: throw CloudException("Sign in first."))
+            val expiresAt = if (session.has("expires_at") && !session.isNull("expires_at")) session.optLong("expires_at") else null
+            if (sessionNeedsRefresh(session.optString("access_token"), expiresAt, Instant.now().epochSecond))
+                session = refreshSession(session)
+            val user = when {
+                clear -> JSONObject(request("/auth/v1/user",
+                    JSONObject().put("data", buildUnlockHintsMetadata(null)),
+                    session.getString("access_token"), method = "PUT"))
+                profile != null -> JSONObject(request("/auth/v1/user",
+                    JSONObject().put("data", buildUnlockHintsMetadata(profile)),
+                    session.getString("access_token"), method = "PUT"))
+                else -> JSONObject(request("/auth/v1/user", bearer = session.getString("access_token")))
+            }
+            check(user.getString("id") == accountScope(app).owner)
+            storeSecret("session", session.put("user", user).toString())
+            if (clear) null else extractUnlockHintsFromUser(user)
         }
     }
 
@@ -375,6 +428,12 @@ internal class Cloud(context: Context) {
             offset += page.length()
         } while (page.length() == 250)
         ledger.merge(entries, deleted, versions)
+        extractUnlockHintsFromUser(session.optJSONObject("user"))?.let { hints ->
+            val vault = StatementUnlockProfile(app)
+            if (runCatching { vault.readProfile() }.getOrNull() == null) {
+                runCatching { vault.saveProfile(hints) }
+            }
+        }
         if (conflict) throw CloudException("Some entries changed on another device. Local changes are still queued.")
     }
 

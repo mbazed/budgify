@@ -66,6 +66,16 @@ class JSONObject {
         }
     }
 
+    fun optDouble(key: String): Double = optDouble(key, Double.NaN)
+    fun optDouble(key: String, fallback: Double): Double {
+        val v = map[key] ?: return fallback
+        return when (v) {
+            is Number -> v.toDouble()
+            is String -> v.toDoubleOrNull() ?: fallback
+            else -> fallback
+        }
+    }
+
     fun optBoolean(key: String): Boolean = optBoolean(key, false)
     fun optBoolean(key: String, fallback: Boolean): Boolean {
         val v = map[key] ?: return fallback

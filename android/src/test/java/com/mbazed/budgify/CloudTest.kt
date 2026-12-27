@@ -44,4 +44,15 @@ class CloudTest {
         assertNull(resolveSessionExpiry(null, null, now))
         assertNull(resolveSessionExpiry(0L, 0L, now))
     }
+
+    @Test fun serializesAndExtractsUnlockHintsFromUserMetadata() {
+        val meta = buildUnlockHintsMetadata(UnlockHintsProfile("  Rahul Sharma  ", "15/08/1995", "xx4321"))
+        val user = org.json.JSONObject().put("user_metadata", meta)
+        val roundTrip = extractUnlockHintsFromUser(user)
+        assertEquals(UnlockHintsProfile("Rahul Sharma", "15081995", "4321"), roundTrip)
+
+        val clearedUser = org.json.JSONObject().put("user_metadata", buildUnlockHintsMetadata(null))
+        assertNull(extractUnlockHintsFromUser(clearedUser))
+        assertNull(extractUnlockHintsFromUser(null))
+    }
 }

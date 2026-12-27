@@ -93,7 +93,16 @@ internal object SmsImport {
                     val classification = classifyFinancialSms(message)
                     when (val parsed = classification.result) {
                         FinancialSms.Ignore -> Unit
-                        FinancialSms.Review -> ledger.importSms(SmsReceipt("sms:$id", true, sender, timestamp, classification.reviewReason), null)
+                        FinancialSms.Review -> {
+                            val fxConverted = if (classification.reviewReason?.contains("Foreign currency") == true) {
+                                tryConvertForeignSms(context, sender, timestamp, message)
+                            } else null
+                            if (fxConverted != null) {
+                                ledger.importSms(fxConverted.first, fxConverted.second)
+                            } else {
+                                ledger.importSms(SmsReceipt("sms:$id", true, sender, timestamp, classification.reviewReason), null)
+                            }
+                        }
                         is FinancialSms.Payment -> {
                             val imported = transaction(parsed, sender, timestamp, message)
                             if (imported == null) {
@@ -108,8 +117,56 @@ internal object SmsImport {
             }
         } ?: return@withLock
         if (newest > watermark) check(prefs.edit().putLong(PREF_LAST_SMS_ID, newest).commit())
+        if (ledger.pendingSmsReviews().any { it.reason?.contains("Foreign currency") == true }) {
+            retryForeignReviews(context, ledger)
+        }
         ledger.reconcileTransfersAndDuplicates()
         prefs.edit().putBoolean(PREF_INITIAL_SCAN_DONE, true).apply()
+    }
+
+    private suspend fun retryForeignReviews(context: Context, ledger: Ledger) {
+        for (review in ledger.pendingSmsReviews().filter { it.reason?.contains("Foreign currency") == true }) {
+            if (!allowed(context) || Store.open(context).ledger() !== ledger) return
+            val id = review.sourceId.removePrefix("sms:").toLongOrNull() ?: continue
+            val uri = ContentUris.withAppendedId(Telephony.Sms.CONTENT_URI, id)
+            val body = context.contentResolver.query(uri, arrayOf(Telephony.Sms.BODY), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) cursor.getString(0) else null
+            } ?: continue
+            val converted = tryConvertForeignSms(context, review.sender, review.receivedAt, body) ?: continue
+            ledger.resolveSmsReview(review.sourceId, converted.first, converted.second)
+        }
+    }
+
+    private suspend fun tryConvertForeignSms(
+        context: Context,
+        sender: String,
+        timestamp: Long,
+        message: String,
+    ): Pair<SmsReceipt, Entry>? {
+        val fx = extractForeignSmsPayment(message) ?: return null
+        val receivedDay = Instant.ofEpochMilli(timestamp).atZone(ZoneId.systemDefault()).toLocalDate()
+        val txDay = fx.day?.takeIf { !it.isAfter(receivedDay.plusDays(1)) } ?: receivedDay
+        val estPaise = FxRates.convertToEstimatedInr(context, txDay.toString(), fx.currency, fx.minorUnits)
+            ?: return null
+        val baseMerchant = fx.merchant?.let { cleanMerchantDisplayName(it).ifBlank { it } } ?: "$sender FX"
+        val label = formatForeignAmount(fx.minorUnits, fx.currency)
+        val kind = if (fx.direction == SmsDirection.CREDIT) "Income" else "Expense"
+        val name = if (fx.direction == SmsDirection.CREDIT) {
+            "$baseMerchant ($label est.)"
+        } else {
+            "$baseMerchant ($label est.)"
+        }.take(80)
+        val category = if (kind == "Expense") inferExpenseCategory(baseMerchant) else kind
+        val identity = "fx:" + UUID.nameUUIDFromBytes("$sender|$timestamp|${message.trim()}".toByteArray(Charsets.UTF_8))
+        return SmsReceipt(identity, false, sender, timestamp) to Entry(
+            id = UUID.nameUUIDFromBytes(identity.toByteArray(Charsets.UTF_8)).toString(),
+            name = name,
+            paise = estPaise,
+            kind = kind,
+            category = category,
+            day = txDay.toString(),
+            created = timestamp,
+        )
     }
 
     suspend fun retryReviews(context: Context, ledger: Ledger) = scanMutex.withLock {
@@ -133,6 +190,8 @@ internal object SmsImport {
             val payment = classification?.result as? FinancialSms.Payment
             val imported = if (payment != null) {
                 transaction(payment, review.sender, review.receivedAt, sample.second)
+            } else if (classification?.reviewReason?.contains("Foreign currency") == true) {
+                tryConvertForeignSms(context, review.sender, review.receivedAt, sample.second)
             } else null
             if (imported != null) {
                 ledger.resolveSmsReview(review.sourceId, imported.first, imported.second)
@@ -330,38 +389,47 @@ class SmsArrival : BroadcastReceiver() {
 }
 
 class LedgerJobs : JobService() {
-    private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
-    private val running = mutableMapOf<Int, Job>()
+    private val supervisor = SupervisorJob()
+    private val scope = CoroutineScope(Dispatchers.IO + supervisor)
+    private val running = java.util.concurrent.ConcurrentHashMap<Int, Job>()
 
     override fun onStartJob(params: JobParameters): Boolean {
-        if (Cloud(this@LedgerJobs).ledgerLocked) {
-            cancelCloudAndImport(this@LedgerJobs)
-            return false
-        }
-        if (params.extras.getString("store") != accountScope(this).database) return false
-        running[params.jobId] = scope.launch {
+        // Keep even preferences, Room initialization and scheduler IPC off the main thread.
+        val id = params.jobId
+        val work = scope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
             var retry = false
             try {
+                val cloud = Cloud(this@LedgerJobs)
+                if (cloud.ledgerLocked || params.extras.getString("store") != accountScope(this@LedgerJobs).database)
+                    return@launch
                 val ledger = Store.open(this@LedgerJobs).ledger()
-                if (params.jobId != SYNC) {
-                    kotlinx.coroutines.withContext(Dispatchers.IO) {
-                        if (params.jobId == RETRY_REVIEWS) SmsImport.retryReviews(this@LedgerJobs, ledger)
+                when (id) {
+                    MAIL -> MailSync.background(this@LedgerJobs, ledger)
+                    SYNC -> if (cloud.signedIn) cloud.sync(ledger)
+                    else -> {
+                        if (id == RETRY_REVIEWS) SmsImport.retryReviews(this@LedgerJobs, ledger)
                         else SmsImport.scan(this@LedgerJobs, ledger)
+                        if (cloud.signedIn) scheduleSync(this@LedgerJobs)
                     }
-                    scheduleSync(this@LedgerJobs)
-                } else {
-                    val cloud = Cloud(this@LedgerJobs)
-                    if (cloud.signedIn) cloud.sync(ledger)
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
-                retry = params.jobId != PERIODIC
+                retry = id != PERIODIC && id != MAIL
+            } finally {
+                val current = coroutineContext[Job]
+                if (current != null && running.remove(id, current)) jobFinished(params, retry)
             }
-            running.remove(params.jobId)
-            jobFinished(params, retry)
         }
+        running.put(id, work)?.cancel()
+        work.start()
         return true
+    }
+
+    override fun onDestroy() {
+        running.clear()
+        supervisor.cancel()
+        super.onDestroy()
     }
 
     override fun onStopJob(params: JobParameters): Boolean {
@@ -370,6 +438,18 @@ class LedgerJobs : JobService() {
     }
 
     companion object {
+        private const val MAIL = 4105
+
+        fun configureMail(context: Context) {
+            if (Cloud(context).signedIn && GmailSyncState.automatic(context)) {
+                schedule(context, MAIL) {
+                    setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
+                    setPersisted(true)
+                    setPeriodic(TimeUnit.HOURS.toMillis(6))
+                }
+            } else context.getSystemService(JobScheduler::class.java).cancel(MAIL)
+        }
+
         private const val IMPORT = 4101
         private const val SYNC = 4102
         private const val PERIODIC = 4103
@@ -395,6 +475,7 @@ class LedgerJobs : JobService() {
 
         fun cancelCloudAndImport(context: Context) {
             cancelImport(context)
+            context.getSystemService(JobScheduler::class.java).cancel(MAIL)
             context.getSystemService(JobScheduler::class.java).cancel(SYNC)
         }
 

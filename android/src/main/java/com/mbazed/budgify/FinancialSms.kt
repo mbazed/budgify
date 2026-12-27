@@ -584,3 +584,90 @@ internal fun classifyFinancialSms(message: String): SmsClassification {
         merchant = extractedCounterparty
     ))
 }
+
+internal data class ForeignSmsPayment(
+    val currency: String,
+    val minorUnits: Long,
+    val direction: SmsDirection,
+    val merchant: String?,
+    val day: LocalDate?,
+    val reference: String?,
+    val accountSuffix: String?,
+)
+
+private val foreignMoneyWithCodePattern = Regex(
+    """\b(USD|EUR|GBP|AED|SGD|AUD|CAD|JPY)\s*([0-9][0-9,]*(?:\.[0-9]+)?)(?![\d,]|\.\d)|([$€£])\s*([0-9][0-9,]*(?:\.[0-9]+)?)(?![\d,]|\.\d)""",
+    RegexOption.IGNORE_CASE
+)
+private val foreignAtMerchantPattern = Regex(
+    """\bat\s+([^;!\r\n,]{2,60}?)(?:\s+(?:on|via|using|from|with|av(?:l|ailable)|ref|upi)\b|\s*\d{2}[-/]\d{2}[-/]\d{2,4}|$)""",
+    RegexOption.IGNORE_CASE
+)
+private val foreignDateSlashPattern = Regex("""\b(\d{1,2}[-/]\d{1,2}[-/]\d{2,4})\b""")
+private val foreignDebitPattern = Regex("""\b(?:debited|paid|spent|charged|withdrawn|deducted|purchase(?:d)?)\b""", RegexOption.IGNORE_CASE)
+private val foreignCreditPattern = Regex("""\b(?:credited|received|deposited|refund(?:ed)?|reversal)\b""", RegexOption.IGNORE_CASE)
+private val foreignCardSuffixPattern = Regex(
+    """\b(?:card|a/c|acct|account)\s*(?:no\.?\s*)?(?:ending(?:\s+in)?|xx+)\s*[: -]*(?:[X*•]+\s*[- ]*\s*)*(\d{4})\b""",
+    RegexOption.IGNORE_CASE
+)
+
+internal fun extractForeignSmsPayment(message: String): ForeignSmsPayment? {
+    val cleanRaw = message.replace(Regex("""[\u200B-\u200D\uFEFF]"""), "")
+    val text = cleanRaw.replace(Regex("""[\s\u00A0]+"""), " ").trim()
+    if (otp.containsMatchIn(text) || !financialContext.containsMatchIn(text)) return null
+    val strippedBalanceLimit = limit.replace(balance.replace(text, " "), " ")
+    val settledActionCheck = negatedReceiptClause.replace(futureActionClause.replace(strippedBalanceLimit, " "), " ")
+    val paymentText = statementDue.replace(settledActionCheck, " ")
+    if (moneyPattern.containsMatchIn(paymentText)) return null
+
+    val fxMatches = foreignMoneyWithCodePattern.findAll(paymentText).toList()
+    if (fxMatches.size != 1) return null
+    val match = fxMatches.single()
+    val currency = when {
+        match.groupValues[1].isNotEmpty() -> match.groupValues[1].uppercase()
+        match.groupValues[3] == "$" -> "USD"
+        match.groupValues[3] == "€" -> "EUR"
+        match.groupValues[3] == "£" -> "GBP"
+        else -> return null
+    }
+    val rawAmount = match.groupValues[2].ifEmpty { match.groupValues[4] }
+    if (isZeroCurrencyAmount(rawAmount) || !groupedAmount.matches(rawAmount)) return null
+    val normalizedAmt = rawAmount.replace(",", "")
+    val minorUnits = if (currency == "JPY") {
+        normalizedAmt.substringBefore('.').toLongOrNull()?.takeIf { it > 0L } ?: return null
+    } else {
+        parseAmount(normalizedAmt) ?: return null
+    }
+    val isDebit = foreignDebitPattern.containsMatchIn(paymentText) || moneySentClause.containsMatchIn(paymentText)
+    val isCredit = foreignCreditPattern.containsMatchIn(paymentText)
+    if (isDebit == isCredit) return null
+    if (failedOnly.containsMatchIn(paymentText) &&
+        !Regex("""\b(?:reversed|reversal|refund(?:ed)?)\b""", RegexOption.IGNORE_CASE).containsMatchIn(paymentText)
+    ) return null
+
+    val merchant = (
+        foreignCardMerchantPattern.find(paymentText)?.groupValues?.get(1)
+            ?: foreignAtMerchantPattern.find(paymentText)?.groupValues?.get(1)
+        )?.trim()?.trimEnd('.')?.takeIf { it.isNotBlank() }
+
+    val txDay = foreignDateSlashPattern.find(paymentText)?.groupValues?.get(1)?.let { raw ->
+        val norm = raw.replace('-', '/')
+        val fmt = if (norm.substringAfterLast('/').length == 4) {
+            java.time.format.DateTimeFormatter.ofPattern("d/M/uuuu")
+        } else {
+            java.time.format.DateTimeFormatter.ofPattern("d/M/uu")
+        }
+        runCatching { LocalDate.parse(norm, fmt) }.getOrNull()
+    }
+    val ref = genericReference.find(paymentText)?.groupValues?.get(1)
+    return ForeignSmsPayment(
+        currency = currency,
+        minorUnits = minorUnits,
+        direction = if (isCredit) SmsDirection.CREDIT else SmsDirection.DEBIT,
+        merchant = merchant,
+        day = txDay,
+        reference = ref,
+        accountSuffix = account.find(text)?.groupValues?.get(1)
+            ?: foreignCardSuffixPattern.find(text)?.groupValues?.get(1),
+    )
+}
