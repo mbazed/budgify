@@ -104,7 +104,7 @@ internal object SmsImport {
                             }
                         }
                         is FinancialSms.Payment -> {
-                            val imported = transaction(parsed, sender, timestamp, message)
+                            val imported = transaction(parsed, sender, timestamp, message, CategoryMemory.snapshot(context))
                             if (imported == null) {
                                 ledger.importSms(SmsReceipt("sms:$id", true, sender, timestamp, "No payment reference or clear card purchase"), null)
                             } else {
@@ -120,7 +120,7 @@ internal object SmsImport {
         if (ledger.pendingSmsReviews().any { it.reason?.contains("Foreign currency") == true }) {
             retryForeignReviews(context, ledger)
         }
-        ledger.reconcileTransfersAndDuplicates()
+        ledger.reconcileTransfersAndDuplicates(CategoryMemory.snapshot(context))
         prefs.edit().putBoolean(PREF_INITIAL_SCAN_DONE, true).apply()
     }
 
@@ -156,7 +156,7 @@ internal object SmsImport {
         } else {
             "$baseMerchant ($label est.)"
         }.take(80)
-        val category = if (kind == "Expense") inferExpenseCategory(baseMerchant) else kind
+        val category = if (kind == "Expense") resolveExpenseCategory(baseMerchant, remembered = CategoryMemory.snapshot(context)) else kind
         val identity = "fx:" + UUID.nameUUIDFromBytes("$sender|$timestamp|${message.trim()}".toByteArray(Charsets.UTF_8))
         return SmsReceipt(identity, false, sender, timestamp) to Entry(
             id = UUID.nameUUIDFromBytes(identity.toByteArray(Charsets.UTF_8)).toString(),
@@ -189,7 +189,7 @@ internal object SmsImport {
             val classification = sample?.first
             val payment = classification?.result as? FinancialSms.Payment
             val imported = if (payment != null) {
-                transaction(payment, review.sender, review.receivedAt, sample.second)
+                transaction(payment, review.sender, review.receivedAt, sample.second, CategoryMemory.snapshot(context))
             } else if (classification?.reviewReason?.contains("Foreign currency") == true) {
                 tryConvertForeignSms(context, review.sender, review.receivedAt, sample.second)
             } else null
@@ -266,8 +266,13 @@ internal object SmsImport {
                 .toList()
         }
 
-    internal fun transaction(payment: FinancialSms.Payment, sender: String, timestamp: Long,
-                            message: String): Pair<SmsReceipt, Entry>? {
+    internal fun transaction(
+        payment: FinancialSms.Payment,
+        sender: String,
+        timestamp: Long,
+        message: String,
+        remembered: CategoryRuleLookup? = null
+    ): Pair<SmsReceipt, Entry>? {
         val receivedDay = Instant.ofEpochMilli(timestamp).atZone(ZoneId.systemDefault()).toLocalDate()
         val card = payment.cardPurchase
         val reference = payment.reference
@@ -305,7 +310,7 @@ internal object SmsImport {
             payment.direction == SmsDirection.CREDIT -> "$sender credit"
             else -> "$sender debit"
         }.take(80)
-        val expenseCategory = if (kind == "Expense") inferExpenseCategory(rawName, message) else kind
+        val expenseCategory = if (kind == "Expense") resolveExpenseCategory(rawName, message, remembered) else kind
         return SmsReceipt(identity, false, sender, timestamp) to Entry(
             id = UUID.nameUUIDFromBytes(identity.toByteArray(Charsets.UTF_8)).toString(),
             name = rawName,
@@ -321,6 +326,7 @@ internal object SmsImport {
         val windowStart = System.currentTimeMillis() - TimeUnit.DAYS.toMillis(90)
         val columns = arrayOf(Telephony.Sms.ADDRESS, Telephony.Sms.BODY, Telephony.Sms.DATE)
         val genericPlaceholder = Regex("""^[A-Z0-9]{3,10}\s+(?:UPI|debit|credit)$""", RegexOption.IGNORE_CASE)
+        val remembered = CategoryMemory.snapshot(context)
         context.contentResolver.query(
             Telephony.Sms.Inbox.CONTENT_URI,
             columns,
@@ -336,7 +342,7 @@ internal object SmsImport {
                 val body = cursor.getString(1).orEmpty()
                 val timestamp = cursor.getLong(2)
                 val payment = classifyFinancialSms(body).result as? FinancialSms.Payment ?: continue
-                val (_, candidate) = transaction(payment, sender, timestamp, body) ?: continue
+                val (_, candidate) = transaction(payment, sender, timestamp, body, remembered) ?: continue
                 val existing = ledger.find(candidate.id)
                 if (existing == null) {
                     // Recover previously ignored "Sent Rs..." alerts safely
@@ -348,7 +354,7 @@ internal object SmsImport {
                     val upgradedKind = if (candidate.kind == "Transfer" && existing.kind != "Transfer") "Transfer" else existing.kind
                     val upgradedCategory = when {
                         upgradedKind == "Transfer" -> "Transfer"
-                        existing.kind == "Expense" && existing.category == "Other" -> inferExpenseCategory(upgradedName, body)
+                        existing.kind == "Expense" && existing.category == "Other" -> resolveExpenseCategory(upgradedName, body, remembered)
                         else -> existing.category
                     }
                     if (upgradedName != existing.name || upgradedKind != existing.kind || upgradedCategory != existing.category) {

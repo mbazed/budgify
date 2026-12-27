@@ -90,15 +90,33 @@ abstract class Ledger {
     abstract suspend fun acknowledge(id: String, changeId: String)
 
     @Transaction
-    open suspend fun autoCategorizeOtherExpenses(): Int {
+    open suspend fun autoCategorizeOtherExpenses(remembered: CategoryRuleLookup? = null): Int {
         var updated = 0
         val genericBankPlaceholder = Regex("""^[A-Z0-9]{3,10}\s+(?:UPI|debit|credit)$""", RegexOption.IGNORE_CASE)
         for (entry in uncategorizedExpenses()) {
             val isGeneric = genericBankPlaceholder.matches(entry.name.trim())
             val nextName = if (isGeneric) entry.name else cleanMerchantDisplayName(entry.name).ifBlank { entry.name }
-            val nextCategory = inferExpenseCategory(nextName)
+            val nextCategory = resolveExpenseCategory(nextName, remembered = remembered)
             if (nextCategory != entry.category || nextName != entry.name) {
                 save(entry.copy(name = nextName, category = nextCategory))
+                updated++
+            }
+        }
+        return updated
+    }
+
+    @Transaction
+    open suspend fun recategorizeByMerchantKey(
+        merchantKey: String,
+        category: String,
+        excludeId: String = ""
+    ): Int {
+        if (category !in expenseCategories) return 0
+        var updated = 0
+        for (entry in allEntries()) {
+            if (entry.id == excludeId || entry.kind != "Expense" || entry.category == category) continue
+            if (merchantRuleKey(entry.name) == merchantKey) {
+                save(entry.copy(category = category))
                 updated++
             }
         }
@@ -108,12 +126,14 @@ abstract class Ledger {
     /**
      * Automatically reconciles:
      * 1) Credit card bill payments & duplicate card-side receipt confirmations -> single Transfer entry.
-     * 2) Outgoing OneCard / CRED / SBI Card Bill / ICICI BIL*INFT*Fxx payments (>= ₹100) -> Transfer.
+     * 2) Outgoing OneCard / CRED / CheQ / bank Card Bill / ICICI BIL*INFT*Fxx payments (>= ₹100) -> Transfer.
      * 3) Self-transfers between the owner's own accounts (dynamically learned from exact-name/amount
      *    opposite-direction pairs within ±1 day, zero hardcoded personal names) -> single Transfer entry.
+     * 4) Exact-paise full refunds matching a prior same-merchant expense within 0..14 days -> paired Transfer
+     *    entries so full refunds don't inflate both Total spent and Total income.
      */
     @Transaction
-    open suspend fun reconcileTransfersAndDuplicates(): Int {
+    open suspend fun reconcileTransfersAndDuplicates(remembered: CategoryRuleLookup? = null): Int {
         val all = allEntries().toMutableList()
         val removedIds = hashSetOf<String>()
         var changed = 0
@@ -124,9 +144,14 @@ abstract class Ledger {
             val db = parseDay(b) ?: return 999L
             return kotlin.math.abs(java.time.temporal.ChronoUnit.DAYS.between(da, db))
         }
+        fun signedDays(from: Entry, to: Entry): Long {
+            val da = parseDay(from) ?: return 999L
+            val db = parseDay(to) ?: return 999L
+            return java.time.temporal.ChronoUnit.DAYS.between(da, db)
+        }
         val genericUpiPlaceholder = Regex("""^[A-Z0-9]{3,10}\s+(?:UPI|debit|credit)$""", RegexOption.IGNORE_CASE)
         val cardConfirmName = Regex("""^(?:SBICRD|ICICIT|AXISBK|BOBONE|HDFCBK|KOTAKB|ONECARD)\s+(?:card\s+payment|UPI)$""", RegexOption.IGNORE_CASE)
-        val cardBillOutgoingName = Regex("""^(?:SBI\s+Card\s+Bill|CRED|OneCard|Card\s+Bill\s+Payment|Flp\d+|Fky\d+|Fkp\d+)$""", RegexOption.IGNORE_CASE)
+        val cardBillOutgoingName = Regex("""^(?:(?:SBI|HDFC|ICICI|Axis|Kotak|BOB|Amex|Credit)\s+Card\s+Bill|CRED|CheQ|OneCard|Card\s+Bill\s+Payment|Flp\d+|Fky\d+|Fkp\d+)$""", RegexOption.IGNORE_CASE)
         val selfExcludedMerchants = Regex("""\b(?:uber|amazon|flipkart|zomato|swiggy|blinkit|bigbasket|ikea|nykaa|pothys|bookmyshow|cinepolis|pvr|railways|irctc|easemytrip|abhibus|google|adobe|apple|refund)\b""", RegexOption.IGNORE_CASE)
         val normalizedToken = { s: String -> s.lowercase().replace(Regex("""[^a-z]"""), "") }
 
@@ -245,15 +270,49 @@ abstract class Ledger {
             }
         }
 
-        changed += recategorizeOtherExpenses()
+        // Step F: Pair exact-paise full refunds with their original same-merchant expense (0..14 days prior)
+        // so cancelled purchases don't artificially inflate both Total spent and Total income.
+        val refundTag = Regex("""^(?:refund\s*:\s*)|(?:\b(?:refund|reversal)\b)""", RegexOption.IGNORE_CASE)
+        fun refundMerchantKey(name: String): String? {
+            val stripped = name.replace(refundTag, " ").trim()
+            return merchantRuleKey(stripped)
+        }
+        val pairedRefundExpenseIds = hashSetOf<String>()
+        for (i in all.indices) {
+            val inc = all[i]
+            if (inc.id in removedIds || inc.kind != "Income") continue
+            if (!refundTag.containsMatchIn(inc.name)) continue
+            val refKey = refundMerchantKey(inc.name) ?: continue
+            val matchIdx = all.indices.firstOrNull { j ->
+                val exp = all[j]
+                exp.id != inc.id &&
+                    exp.id !in removedIds &&
+                    exp.id !in pairedRefundExpenseIds &&
+                    exp.kind == "Expense" &&
+                    exp.paise == inc.paise &&
+                    signedDays(exp, inc) in 0L..14L &&
+                    merchantRuleKey(exp.name) == refKey
+            } ?: continue
+            val exp = all[matchIdx]
+            val expUpdated = exp.copy(kind = "Transfer", category = "Transfer")
+            val incUpdated = inc.copy(kind = "Transfer", category = "Transfer")
+            save(expUpdated)
+            save(incUpdated)
+            all[matchIdx] = expUpdated
+            all[i] = incUpdated
+            pairedRefundExpenseIds += exp.id
+            changed += 2
+        }
+
+        changed += recategorizeOtherExpenses(remembered)
         return changed
     }
 
-    open suspend fun recategorizeOtherExpenses(): Int {
+    open suspend fun recategorizeOtherExpenses(remembered: CategoryRuleLookup? = null): Int {
         var updatedCount = 0
         for (entry in allEntries()) {
             if (entry.kind != "Expense" || entry.category != "Other") continue
-            val newCategory = inferExpenseCategory(entry.name)
+            val newCategory = resolveExpenseCategory(entry.name, remembered = remembered)
             if (newCategory != "Other") {
                 save(entry.copy(category = newCategory))
                 updatedCount++

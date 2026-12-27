@@ -106,21 +106,25 @@ internal object MailSync {
             },
             checkpoint = { batch, statements, items ->
                 active()
+                val remembered = CategoryMemory.snapshot(context)
+                fun Entry.withRememberedCategory(): Entry =
+                    if (kind == "Expense") copy(category = resolveExpenseCategory(name, remembered = remembered)) else this
                 val review = mutableListOf<MailReviewRow>()
                 for (c in items) {
                     val receipt = SmsReceipt(c.receiptSourceId, false, c.sourceLabel, c.entry.created)
+                    val baseEntry = c.entry.withRememberedCategory()
                     when {
-                        c.isClearNew -> if (ledger.addMailIfAbsent(c.entry, receipt)) added++
-                        c.isFxReconciled -> { ledger.reconcileFxStatementEntry(c.entry, receipt, c.matchedSmsIds); fx++ }
+                        c.isClearNew -> if (ledger.addMailIfAbsent(baseEntry, receipt)) added++
+                        c.isFxReconciled -> { ledger.reconcileFxStatementEntry(baseEntry, receipt, c.matchedSmsIds); fx++ }
                         c.isFxReview && !c.originalCurrency.isNullOrBlank() && (c.originalMinorUnits ?: 0L) > 0L -> {
                             val fxCur = checkNotNull(c.originalCurrency)
                             val fxMinor = checkNotNull(c.originalMinorUnits)
-                            val estPaise = FxRates.convertToEstimatedInr(context, c.entry.day, fxCur, fxMinor)
+                            val estPaise = FxRates.convertToEstimatedInr(context, baseEntry.day, fxCur, fxMinor)
                             if (estPaise != null) {
                                 val label = formatForeignAmount(fxMinor, fxCur)
-                                val estEntry = c.entry.copy(
+                                val estEntry = baseEntry.copy(
                                     paise = estPaise,
-                                    name = "${c.entry.name} ($label est.)".take(80),
+                                    name = "${baseEntry.name} ($label est.)".take(80),
                                 )
                                 if (ledger.addMailIfAbsent(estEntry, receipt)) added++
                             } else {
@@ -139,7 +143,7 @@ internal object MailSync {
         )
         active()
         if (added + fx > 0) {
-            ledger.reconcileTransfersAndDuplicates()
+            ledger.reconcileTransfersAndDuplicates(CategoryMemory.snapshot(context))
             LedgerJobs.scheduleSync(context)
         }
         active()
@@ -182,12 +186,13 @@ internal object MailSync {
             if (fxMinor <= 0L) continue
             val estPaise = FxRates.convertToEstimatedInr(context, row.day, fxCur, fxMinor) ?: continue
             val label = formatForeignAmount(fxMinor, fxCur)
+            val remembered = CategoryMemory.snapshot(context)
             val estEntry = Entry(
                 id = row.id,
                 name = "${row.name} ($label est.)".take(80),
                 paise = estPaise,
                 kind = row.kind,
-                category = row.category,
+                category = if (row.kind == "Expense") resolveExpenseCategory(row.name, remembered = remembered) else row.category,
                 day = row.day,
                 created = row.created,
             )
@@ -196,7 +201,7 @@ internal object MailSync {
             fxConvertedFromCache++
         }
         if (fxConvertedFromCache > 0) {
-            ledger.reconcileTransfersAndDuplicates()
+            ledger.reconcileTransfersAndDuplicates(CategoryMemory.snapshot(context))
             LedgerJobs.scheduleSync(context)
         }
         val reviews = index.reviews().map { it.candidate() }
@@ -289,8 +294,12 @@ internal object MailSync {
                     MailTxKind.TRANSFER -> "Transfer"
                     MailTxKind.STATEMENT_TOTAL -> return@forEachIndexed
                 }
+                val remembered = CategoryMemory.snapshot(context)
+                val resolvedCat = if (kind == "Expense") {
+                    remembered.categoryForKey(merchantRuleKey(line.displayName).orEmpty()) ?: line.category
+                } else kind
                 val entry = Entry(entryId, line.displayName.take(80), line.tx.paise, kind,
-                    if (kind == "Expense") line.category else kind, line.tx.date.toString(), stmt.emailDateMs)
+                    resolvedCat, line.tx.date.toString(), stmt.emailDateMs)
                 val fxCur = line.tx.originalCurrency ?: line.tx.currency.takeIf { !it.equals("INR", true) }
                 val fxMinor = line.tx.originalMinorUnits ?: line.tx.paise.takeIf { !line.tx.currency.equals("INR", true) }
                 val c = GmailCandidate(entry, receiptId, decision.status, decision.reason, decision.matchedSmsIds,
@@ -317,7 +326,7 @@ internal object MailSync {
                 }
             }
             if (added + fx > 0) {
-                ledger.reconcileTransfersAndDuplicates()
+                ledger.reconcileTransfersAndDuplicates(CategoryMemory.snapshot(context))
                 LedgerJobs.scheduleSync(context)
             }
         }

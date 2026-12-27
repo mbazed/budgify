@@ -567,8 +567,9 @@ private fun Home(
     }
     LaunchedEffect(ledger) {
         try {
-            val categorized = ledger.autoCategorizeOtherExpenses()
-            val reconciled = ledger.reconcileTransfersAndDuplicates()
+            val remembered = CategoryMemory.snapshot(context)
+            val categorized = ledger.autoCategorizeOtherExpenses(remembered)
+            val reconciled = ledger.reconcileTransfersAndDuplicates(remembered)
             if (categorized + reconciled > 0) {
                 LedgerJobs.scheduleSync(context)
                 if (signedIn) cloud.sync(ledger)
@@ -640,13 +641,19 @@ private fun Home(
                     editor = null
                     pendingReviewSourceId = null
                 },
-                    delete = { deleting = original }, save = { entry ->
+                    delete = { deleting = original }, save = { entry, rememberRule, applyToMatching ->
                         editingBusy = true
                         editingError = ""
                         scope.launch {
                             try {
                                 if (reviewSourceId != null) ledger.approveSmsReview(reviewSourceId, entry)
                                 else ledger.save(entry)
+                                if (rememberRule && entry.kind == "Expense") {
+                                    val savedRule = CategoryMemory.remember(context, entry.name, entry.category)
+                                    if (applyToMatching && savedRule != null) {
+                                        ledger.recategorizeByMerchantKey(savedRule.key, entry.category, excludeId = entry.id)
+                                    }
+                                }
                                 LedgerJobs.scheduleSync(context)
                                 if (signedIn) scope.launch {
                                     try {
@@ -670,7 +677,7 @@ private fun Home(
                                 editingBusy = false
                             }
                         }
-                    }, isNew = reviewSourceId != null || original.paise == 0L)
+                    }, isNew = reviewSourceId != null || original.paise == 0L, allEntries = all.orEmpty())
             }
         }
         "cloud", "welcome" -> ProfileScreen(

@@ -11,6 +11,7 @@ internal data class AccountScope(val owner: String?, val legacy: String?) {
     val database = "budgify$suffix.db"
     val imports = "sms_import$suffix"
     val gmailPrefs = "gmail_import$suffix"
+    val categoryRules = "category_rules$suffix"
 }
 
 internal fun accountScope(context: Context): AccountScope {

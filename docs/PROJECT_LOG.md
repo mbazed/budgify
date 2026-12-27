@@ -2,6 +2,25 @@
 
 Update this file with each implementation change, decision, and verification result. Keep credentials, sign-in links, and transaction data out of the log.
 
+## Intelligent Categorization, Remembered Rules & Refund Reconciliation (2026-12-27)
+
+- **Account-scoped merchant category memory (`CategoryMemory.kt`, `AccountScope.kt`):**
+  - Added per-account `categoryRules` preference scope (`category_rules$suffix`, zero Room schema migration) storing user-remembered merchant → category mappings cleanly isolated across signed-in accounts and guest mode.
+  - Added `merchantRuleKey()` normalization (strips gateway prefixes/suffixes and FX estimate suffixes, skips generic bank/UPI placeholders, refunds, and ultra-short strings) and `resolveExpenseCategory()` so user overrides always take precedence over built-in heuristics.
+  - Wired `CategoryMemory.snapshot(context)` across `SmsImport.kt`, `MailSync.kt`, `MainActivity.kt` startup auto-categorization, and `Ledger.kt`.
+- **Expanded Indian merchant rules & refund reconciliation (`Categorizer.kt`, `Ledger.kt`):**
+  - Expanded canonical merchant normalization and keyword rules across all 6 expense categories (groceries/dining: DMart, JioMart, Licious, Country Delight, Starbucks, Blue Tokai, Third Wave, Chaayos, tiffins/canteen/mess; travel: Rapido, Ola, Namma Yatri, BluSmart, IndiGo, Air India, MakeMyTrip, Goibibo, Cleartrip, Ixigo, redBus, metro networks, OYO/hotels; shopping: Myntra, AJIO, Meesho, Decathlon, Lenskart, electronics/retail; bills: NoBroker, MyGate, Urban Company, Zerodha, Groww, CheQ, utilities/insurance/SIPs; entertainment: JioHotstar, Playo/turf, OTT/gaming; health: Tata 1mg, PharmEasy, cult.fit, pathlabs/hospitals).
+  - Added `Ledger.recategorizeByMerchantKey()` to bulk-update matching past expenses in one Room transaction and queue cloud sync.
+  - Added conservative exact-paise full-refund pairing (`Step F` in `Ledger.reconcileTransfersAndDuplicates`) matching explicit `Refund:` / `reversal` income to a prior same-merchant expense within `0..14` days (converting both legs to `Transfer` so cancelled purchases no longer inflate both Total spent and Total income, while leaving partial refunds untouched) plus `CheQ` / bank card bill repayment reclassification.
+- **Interactive UI (`Screens.kt`, `MainActivity.kt`):**
+  - Added `"Remember for <Merchant>"` (auto-enabled when changing an existing expense’s category) and `"Update N matching expenses"` toggles in `Editor`.
+  - Upgraded `Settings → Categories` to display saved-rule counts, list remembered merchant rules with one-tap removal, and provide a `"Re-apply rules to Other"` action.
+- **Verification:**
+  - Added `CategoryMemoryTest.kt` (5 tests) and expanded `CategorizerTest.kt` (+1 test).
+  - Offline `gradle --offline --max-workers=2 --continue assembleDebug testDebugUnitTest lintDebug` passed: **143/143** unit tests passing (`0` failures, `0` errors, `0` skipped), **0 lint errors** (29 benign warnings), `verifySupabaseKey` passed, `git diff --check` clean.
+  - Signed APK `android/build/outputs/apk/debug/Budgify-debug.apk` (`15,318,633` bytes, SHA-256 `4158aaa87275c6f9958e5d43caea7bec57e95b800b919d391eefbf245fd421f3`, V2 cert `07bf433eeeb0cd3b56cf9f5062b97fc3fac70aad59d28a958d3b23d41b07dfea`) installed in place (`pm install -r`, data preserved) and launched on `emulator-5560` (`NO_BUDGIFY_CRASHES`, `NO_SHADER_OR_RUNTIME_ERRORS`).
+  - **Live end-to-end UI QA (`emulator-5560`, isolated `com.mbazed.budgify.staging` Guest mode; pilot untouched):** Verified adding two synthetic `"Other"` expenses, changing one to `Bills` auto-enabled `Remember for Blue Moon Studio` and revealed `Update 1 matching expense`, saving bulk-moved both (`₹770`) to `Bills` (`Other` removed), `Settings → Categories` displayed `7 categories · 1 saved rule`, `Remembered rules` listed `Blue Moon Studio → Bills`, `Re-apply rules to Other` reported all matching expenses categorized, and `Remove` deleted the rule cleanly. Ready to commit & push.
+
 ## Comprehensive UI/UX Refinement & Design System Overhaul — Completed & Verified (2026-12-26)
 
 - **Background continuity & material system (`MainActivity.kt`, `Glass.kt`, `FormControls.kt`, `ThemeSystem.kt`, `AppearanceScreen.kt`):**

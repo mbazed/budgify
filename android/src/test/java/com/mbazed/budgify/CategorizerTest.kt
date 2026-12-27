@@ -103,4 +103,37 @@ class CategorizerTest {
         assertEquals("Bills", inferExpenseCategory("Google"))
         assertEquals("Bills", inferExpenseCategory("Gst"))
     }
+
+    @Test fun classifiesBroadIndianUpiAndCardMerchants() {
+        assertEquals("DMart", cleanMerchantDisplayName("Avenue Supermarts Ltd"))
+        assertEquals("Food", inferExpenseCategory("DMart"))
+        assertEquals("Food", inferExpenseCategory(cleanMerchantDisplayName("Tata Starbucks Pvt Ltd")))
+        assertEquals("Food", inferExpenseCategory("Country Delight"))
+        assertEquals("Food", inferExpenseCategory("Licious Fresh"))
+
+        assertEquals("Rapido", cleanMerchantDisplayName("Roppen Transportation"))
+        assertEquals("Travel", inferExpenseCategory("Rapido"))
+        assertEquals("IndiGo", cleanMerchantDisplayName("InterGlobe Aviation Ltd"))
+        assertEquals("Travel", inferExpenseCategory("IndiGo"))
+        assertEquals("Travel", inferExpenseCategory("DMRC Metro"))
+        assertEquals("Travel", inferExpenseCategory("OYO Rooms"))
+
+        assertEquals("AJIO", cleanMerchantDisplayName("AJIO Reliance Retail"))
+        assertEquals("Shopping", inferExpenseCategory("AJIO"))
+        assertEquals("Meesho", cleanMerchantDisplayName("Fashnear Technologies"))
+        assertEquals("Shopping", inferExpenseCategory("Meesho"))
+        assertEquals("Shopping", inferExpenseCategory("Lenskart"))
+        assertEquals("Shopping", inferExpenseCategory("Decathlon"))
+
+        assertEquals("Bills", inferExpenseCategory("NoBroker Rent"))
+        assertEquals("Bills", inferExpenseCategory("Urban Company"))
+        assertEquals("Bills", inferExpenseCategory("Zerodha Coin"))
+        assertEquals("Bills", inferExpenseCategory("BESCOM Electricity"))
+        assertEquals("Bills", inferExpenseCategory("CheQ"))
+
+        assertEquals("Entertainment", inferExpenseCategory("Playo Turf"))
+        assertEquals("Entertainment", inferExpenseCategory("JioHotstar"))
+        assertEquals("Health", inferExpenseCategory("cult.fit"))
+        assertEquals("Health", inferExpenseCategory("Dr Lal PathLabs"))
+    }
 }

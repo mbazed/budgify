@@ -1141,8 +1141,15 @@ internal fun SettingsScreen(
                     SettingsRow("Currency", "Indian rupee · INR", divider = true, leading = {
                         Text("₹", style = MaterialTheme.typography.titleLarge, color = primary)
                     })
-                    SettingsRow("Categories", "${groups.size} expense categories", divider = true,
-                        leading = { CategoryGlyph("Other", primary, size = 20.dp) }) { dialog = "Expense categories" }
+                    val savedRulesCount = remember(dialog) { CategoryMemory.rules(context).size }
+                    SettingsRow(
+                        "Categories",
+                        if (savedRulesCount == 0) "${groups.size} expense categories"
+                        else if (savedRulesCount == 1) "${groups.size} categories · 1 saved rule"
+                        else "${groups.size} categories · $savedRulesCount saved rules",
+                        divider = true,
+                        leading = { CategoryGlyph("Other", primary, size = 20.dp) }
+                    ) { dialog = "Expense categories" }
                 }
             }
             item {
@@ -1210,11 +1217,84 @@ internal fun SettingsScreen(
                             Text("Statement access", style = MaterialTheme.typography.titleMedium)
                             Detail("The details you provide (name, birth date and last four digits) sync through your account profile. Budgify can remember passwords that open statements automatically. These passwords are encrypted on this device. Use Clear all in Statement access to remove them.")
                         }
-                        else -> groups.forEachIndexed { index, group ->
-                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                                CategoryGlyph(group, LocalBudgifyPalette.current.categoryColors[index])
-                                Text(group)
+                        else -> {
+                            var savedRules by remember { mutableStateOf(CategoryMemory.rules(context)) }
+                            var recatBusy by remember { mutableStateOf(false) }
+                            var recatMessage by remember { mutableStateOf("") }
+                            groups.forEachIndexed { index, group ->
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                    CategoryGlyph(group, LocalBudgifyPalette.current.categoryColors[index])
+                                    Text(group)
+                                }
                             }
+                            HorizontalDivider(color = LocalBudgifyPalette.current.divider)
+                            Text("Remembered rules", style = MaterialTheme.typography.titleMedium)
+                            if (savedRules.isEmpty()) {
+                                Detail("Change any expense’s category to remember it for future payments from the same merchant.")
+                            } else {
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    savedRules.forEach { rule ->
+                                        val catColor = LocalBudgifyPalette.current.categoryColors
+                                            .getOrElse(groups.indexOf(rule.category)) { primary }
+                                        Row(
+                                            Modifier.fillMaxWidth(),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            CategoryGlyph(rule.category, catColor, size = 16.dp)
+                                            Column(Modifier.weight(1f)) {
+                                                Text(
+                                                    rule.label,
+                                                    style = MaterialTheme.typography.bodyMedium,
+                                                    maxLines = 1,
+                                                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
+                                                )
+                                                Detail(rule.category)
+                                            }
+                                            TextButton(
+                                                onClick = {
+                                                    CategoryMemory.forget(context, rule.key)
+                                                    savedRules = CategoryMemory.rules(context)
+                                                },
+                                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                                            ) {
+                                                Text("Remove", color = LocalBudgifyPalette.current.error, style = MaterialTheme.typography.labelMedium)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            GlassSecondaryPill(
+                                onClick = {
+                                    recatBusy = true
+                                    recatMessage = ""
+                                    scope.launch {
+                                        try {
+                                            val updated = ledger.autoCategorizeOtherExpenses(CategoryMemory.snapshot(context))
+                                            if (updated > 0) {
+                                                LedgerJobs.scheduleSync(context)
+                                                if (signedIn) runCatching { cloud.sync(ledger) }
+                                            }
+                                            recatMessage = when (updated) {
+                                                0 -> "All matching “Other” expenses are already categorized."
+                                                1 -> "Updated 1 expense."
+                                                else -> "Updated $updated expenses."
+                                            }
+                                        } catch (cancel: kotlinx.coroutines.CancellationException) {
+                                            throw cancel
+                                        } catch (_: Exception) {
+                                            recatMessage = "Could not re-categorize right now."
+                                        } finally {
+                                            recatBusy = false
+                                        }
+                                    }
+                                },
+                                enabled = !recatBusy,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(if (recatBusy) "Applying rules…" else "Re-apply rules to Other")
+                            }
+                            if (recatMessage.isNotBlank()) Feedback(recatMessage)
                         }
                     }
                 }
@@ -1942,8 +2022,14 @@ internal fun ProfileScreen(
 
 @Composable
 internal fun Editor(
-    entry: Entry, busy: Boolean, error: String, close: () -> Unit, delete: () -> Unit,
-    save: (Entry) -> Unit, isNew: Boolean = entry.paise == 0L
+    entry: Entry,
+    busy: Boolean,
+    error: String,
+    close: () -> Unit,
+    delete: () -> Unit,
+    save: (Entry, Boolean, Boolean) -> Unit,
+    isNew: Boolean = entry.paise == 0L,
+    allEntries: List<Entry> = emptyList()
 ) {
     val palette = LocalBudgifyPalette.current
     var name by rememberSaveable { mutableStateOf(entry.name) }
@@ -1951,6 +2037,29 @@ internal fun Editor(
     var kind by rememberSaveable { mutableStateOf(entry.kind) }
     var category by rememberSaveable { mutableStateOf(entry.category) }
     var day by rememberSaveable { mutableStateOf(entry.day) }
+    val merchantKey = remember(name) { merchantRuleKey(name) }
+    val cleanMerchantLabel = remember(name) {
+        val stripped = name.trim().replace(Regex("""\s*\([^)]*\best\.?\)\s*$""", RegexOption.IGNORE_CASE), "").trim()
+        cleanMerchantDisplayName(stripped).ifBlank { stripped }.take(40)
+    }
+    val categoryChanged = !isNew && kind == "Expense" && category != entry.category
+    val otherMatchingCount = remember(allEntries, merchantKey, category, kind, entry.id) {
+        if (kind != "Expense" || merchantKey == null) 0
+        else allEntries.count { other ->
+            other.id != entry.id &&
+                other.kind == "Expense" &&
+                other.category != category &&
+                merchantRuleKey(other.name) == merchantKey
+        }
+    }
+    var rememberRule by rememberSaveable(entry.id) { mutableStateOf(false) }
+    var applyToMatching by rememberSaveable(entry.id) { mutableStateOf(true) }
+    var userTouchedRemember by rememberSaveable(entry.id) { mutableStateOf(false) }
+    LaunchedEffect(categoryChanged, merchantKey) {
+        if (!userTouchedRemember) {
+            rememberRule = categoryChanged && merchantKey != null
+        }
+    }
     val today = LocalDate.now()
     val yesterday = today.minusDays(1)
     val validDay = runCatching { LocalDate.parse(day) }.getOrNull()?.let {
@@ -2070,6 +2179,57 @@ internal fun Editor(
                         ) {
                             Text("Category", style = MaterialTheme.typography.titleMedium)
                             ChoiceChips(groups, category, !busy) { category = it }
+                            if (merchantKey != null) {
+                                HorizontalDivider(
+                                    Modifier.padding(top = 4.dp),
+                                    thickness = 0.7.dp,
+                                    color = palette.divider
+                                )
+                                Row(
+                                    Modifier.fillMaxWidth().padding(top = 2.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                ) {
+                                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Text(
+                                            "Remember for $cleanMerchantLabel",
+                                            style = MaterialTheme.typography.titleSmall,
+                                            maxLines = 1,
+                                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
+                                        )
+                                        Detail("Auto-categorize future payments as $category")
+                                    }
+                                    GlassSwitch(
+                                        checked = rememberRule,
+                                        onCheckedChange = {
+                                            userTouchedRemember = true
+                                            rememberRule = it
+                                        },
+                                        enabled = !busy
+                                    )
+                                }
+                                AnimatedVisibility(rememberRule && otherMatchingCount > 0) {
+                                    Row(
+                                        Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                    ) {
+                                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                            Text(
+                                                if (otherMatchingCount == 1) "Update 1 matching expense"
+                                                else "Update $otherMatchingCount matching expenses",
+                                                style = MaterialTheme.typography.titleSmall
+                                            )
+                                            Detail("Move past $cleanMerchantLabel expenses to $category")
+                                        }
+                                        GlassSwitch(
+                                            checked = applyToMatching,
+                                            onCheckedChange = { applyToMatching = it },
+                                            enabled = !busy
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -2083,8 +2243,18 @@ internal fun Editor(
                         enabled = !busy && name.isNotBlank() && paise != null && validDay && (kind != "Expense" || category in groups),
                         onClick = {
                             focus.clearFocus()
-                            save(entry.copy(name = name.trim(), paise = requireNotNull(paise), day = day,
-                                kind = kind, category = if (kind == "Expense") category else kind))
+                            val savedEntry = entry.copy(
+                                name = name.trim(),
+                                paise = requireNotNull(paise),
+                                day = day,
+                                kind = kind,
+                                category = if (kind == "Expense") category else kind
+                            )
+                            save(
+                                savedEntry,
+                                kind == "Expense" && merchantKey != null && rememberRule,
+                                kind == "Expense" && merchantKey != null && rememberRule && applyToMatching && otherMatchingCount > 0
+                            )
                         }
                     ) { Text("Save transaction", fontWeight = FontWeight.SemiBold) }
                     if (!isNew) {
