@@ -295,10 +295,16 @@ internal object GmailQueryBuilder {
             "ticketnew", "amort", "flexipay", "tnc", "w-8ben", "w8ben",
             "account_opening", "opening_form", "brochure", "flyer", "policy",
             "terms", "receipt", "agreement", "consent", "stamp duty",
-            "weekly_statement", "weekly statement", "application_form", "application form",
-            "emi letter", "emi_letter", "welcome_kit", "welcome kit",
-            "mitc", "schedule_of_charges", "schedule of charges",
-            "key_fact", "key fact", "kfs", "noc", "closure"
+            "weekly_statement", "weekly statement", "weekly-statement", "weeklystatement",
+            "weekly_summary", "weekly summary", "fortnightly", "daily_statement", "daily statement",
+            "application_form", "application form",
+            "emi letter", "emi_letter", "welcome_kit", "welcome kit", "welcome_letter", "welcome letter",
+            "mitc", "most_important_terms", "schedule_of_charges", "schedule of charges",
+            "key_fact", "key fact", "kfs", "noc", "closure",
+            "sanction_letter", "sanction letter", "reward_points", "reward points",
+            "cas_statement", "consolidated_account_statement", "demat", "holding_statement",
+            "holdings_statement", "portfolio", "nsdl", "cdsl", "cams", "kfintech",
+            "form16", "form_16", "form26as", "interest_certificate", "provisional_certificate"
         )
         if (excluded.any { lower.contains(it) }) return false
         return lower.contains("statement") || lower.contains("stmt") ||

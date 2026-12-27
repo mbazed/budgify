@@ -2,6 +2,19 @@
 
 Update this file with each implementation change, decision, and verification result. Keep credentials, sign-in links, and transaction data out of the log.
 
+## Durable Statement Metadata Retry Queue & Bank PDF Filter Polish (2026-12-27)
+
+- **Durable retry queue for Statement Access metadata (`StatementUnlockProfile.kt`, `Cloud.kt`, `StatementAccess.kt`):**
+  - Added `StatementSyncPending` (`NONE`, `UPSERT`, `CLEAR`) stored in owner-scoped prefs (`__pending_sync_v1__`, zero PII, excluded from `configured`) and pure reconciliation policy `decideStatementMetadataSync()`.
+  - Updated `Cloud.syncWithSession()` and `StatementAccessSheet` so a failed offline save or `Clear all` stays durably queued, schedules `LedgerJobs.scheduleSync()`, automatically flushes on next sync or sheet open, and **never** allows old remote Supabase `user_metadata` to resurrect cleared details or overwrite newer local edits.
+- **Bank statement PDF filtering & issuer password hints (`GmailImport.kt`, `StatementPasswordHints.kt`):**
+  - Expanded `GmailQueryBuilder.isLikelyStatementAttachment()` exclusions to filter out hyphenated/joined weekly summaries (`weekly-statement`, `weeklystatement`, `weekly_summary`, `fortnightly`, `daily_statement`), investment/demat CAS statements (`nsdl`, `cdsl`, `cams`, `kfintech`, `demat`, `holding_statement`, `portfolio`), tax/interest certificates, sanction letters, welcome letters, and reward notices.
+  - Added issuer-specific password derivations for `Federal Bank`, `IndusInd`, `Yes Bank`, `HSBC`, and `OneCard` in `deriveStatementPasswords()`.
+- **Verification:**
+  - Added 3 unit tests in `StatementHintsTest.kt` covering `decideStatementMetadataSync`, weekly/non-bank statement filtering, and additional Indian issuers.
+  - Offline `gradle --offline --max-workers=2 --continue assembleDebug testDebugUnitTest lintDebug` passed: **150/150** unit tests passing (`0` failures, `0` errors, `0` skipped), **0 lint errors** (34 benign warnings), `verifySupabaseKey` passed, `git diff --check` clean.
+  - Signed pilot APK `android/build/outputs/apk/debug/Budgify-debug.apk` (`12,386,981` bytes, SHA-256 `d5e80ee0e50cc4485a16bbbb3009f5fa2874bcbd8f2b3a6a481451362c5fa041`, V2 cert `07bf433eeeb0cd3b56cf9f5062b97fc3fac70aad59d28a958d3b23d41b07dfea`) installed in place (`pm install -r`, data preserved) and cold-launched on `emulator-5560` (`NO_BUDGIFY_CRASHES`, `NO_SHADER_OR_RUNTIME_ERRORS`). Committed & pushed.
+
 ## Monthly & Category Budgets, 6-Month Spending Trends & Recurring Bills (2026-12-27)
 
 - **Account-scoped budget store & pure analytics engine (`BudgetsAndTrends.kt`, `AccountScope.kt`):**

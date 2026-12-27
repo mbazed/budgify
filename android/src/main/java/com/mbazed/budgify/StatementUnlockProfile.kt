@@ -10,16 +10,58 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
+internal enum class StatementSyncPending {
+    NONE,
+    UPSERT,
+    CLEAR
+}
+
+internal data class StatementSyncDecision(
+    val pushClear: Boolean = false,
+    val pushProfile: UnlockHintsProfile? = null,
+    val applyRemote: UnlockHintsProfile? = null
+)
+
+/**
+ * Pure reconciliation policy for statement unlock metadata.
+ * A pending local CLEAR or UPSERT always takes precedence over remote user_metadata so a failed
+ * offline clear/edit can never be silently overwritten or resurrected by a later sync.
+ */
+internal fun decideStatementMetadataSync(
+    pending: StatementSyncPending,
+    local: UnlockHintsProfile?,
+    remote: UnlockHintsProfile?
+): StatementSyncDecision = when (pending) {
+    StatementSyncPending.CLEAR -> StatementSyncDecision(pushClear = true)
+    StatementSyncPending.UPSERT -> if (local == null || local.isEmpty) {
+        StatementSyncDecision(pushClear = true)
+    } else {
+        StatementSyncDecision(pushProfile = local)
+    }
+    StatementSyncPending.NONE -> if ((local == null || local.isEmpty) && remote != null && !remote.isEmpty) {
+        StatementSyncDecision(applyRemote = remote)
+    } else {
+        StatementSyncDecision()
+    }
+}
+
 // Store only an explicitly supplied and verified password, scoped to one owner and issuer.
 internal class StatementUnlockProfile(context: Context) {
     private val app = context.applicationContext
     private val owner = accountScope(app).owner
     private val alias = "budgify-statement-$owner"
     private val prefs = app.getSharedPreferences(alias, Context.MODE_PRIVATE)
-    val configured get() = owner != null && prefs.all.isNotEmpty()
+    val configured get() = owner != null && prefs.all.keys.any { it != PENDING_SYNC_KEY }
+    val pendingSync: StatementSyncPending
+        get() = when (prefs.getString(PENDING_SYNC_KEY, null)) {
+            "UPSERT" -> StatementSyncPending.UPSERT
+            "CLEAR" -> StatementSyncPending.CLEAR
+            else -> StatementSyncPending.NONE
+        }
 
     companion object {
         private const val HINTS_PROFILE_KEY = "__hints_profile_v1__"
+        private const val PENDING_SYNC_KEY = "__pending_sync_v1__"
     }
 
     private fun store(): KeyStore {
@@ -53,10 +95,12 @@ internal class StatementUnlockProfile(context: Context) {
         return try { String(plain, Charsets.UTF_8) } finally { plain.fill(0) }
     }
 
-    fun saveProfile(profile: UnlockHintsProfile) {
+    fun saveProfile(profile: UnlockHintsProfile, markPending: Boolean = true) {
         if (profile.isEmpty) {
             store()
-            check(prefs.edit().remove(HINTS_PROFILE_KEY).commit())
+            val edit = prefs.edit().remove(HINTS_PROFILE_KEY)
+            if (markPending) edit.putString(PENDING_SYNC_KEY, "CLEAR") else edit.remove(PENDING_SYNC_KEY)
+            check(edit.commit())
             return
         }
         val json = org.json.JSONObject()
@@ -65,6 +109,9 @@ internal class StatementUnlockProfile(context: Context) {
             .put("c", profile.cardLast4.filter(Char::isDigit).takeLast(4))
             .toString()
         save(HINTS_PROFILE_KEY, json)
+        val edit = prefs.edit()
+        if (markPending) edit.putString(PENDING_SYNC_KEY, "UPSERT") else edit.remove(PENDING_SYNC_KEY)
+        check(edit.commit())
     }
 
     fun readProfile(): UnlockHintsProfile? {
@@ -79,8 +126,16 @@ internal class StatementUnlockProfile(context: Context) {
         }.getOrNull()?.takeUnless { it.isEmpty }
     }
 
-    fun clear() {
+    fun clearPendingSync() {
+        if (prefs.contains(PENDING_SYNC_KEY)) {
+            check(prefs.edit().remove(PENDING_SYNC_KEY).commit())
+        }
+    }
+
+    fun clear(markPending: Boolean = true) {
         store().deleteEntry(alias)
-        check(prefs.edit().clear().commit())
+        val edit = prefs.edit().clear()
+        if (markPending) edit.putString(PENDING_SYNC_KEY, "CLEAR")
+        check(edit.commit())
     }
 }

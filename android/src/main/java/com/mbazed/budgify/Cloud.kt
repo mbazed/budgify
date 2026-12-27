@@ -428,10 +428,31 @@ internal class Cloud(context: Context) {
             offset += page.length()
         } while (page.length() == 250)
         ledger.merge(entries, deleted, versions)
-        extractUnlockHintsFromUser(session.optJSONObject("user"))?.let { hints ->
-            val vault = StatementUnlockProfile(app)
-            if (runCatching { vault.readProfile() }.getOrNull() == null) {
-                runCatching { vault.saveProfile(hints) }
+        val vault = StatementUnlockProfile(app)
+        val localHints = runCatching { vault.readProfile() }.getOrNull()
+        val remoteHints = extractUnlockHintsFromUser(session.optJSONObject("user"))
+        val decision = decideStatementMetadataSync(vault.pendingSync, localHints, remoteHints)
+        when {
+            decision.pushClear -> runCatching {
+                val updatedUser = JSONObject(request("/auth/v1/user",
+                    JSONObject().put("data", buildUnlockHintsMetadata(null)),
+                    token, method = "PUT"))
+                if (updatedUser.optString("id") == owner) {
+                    storeSecret("session", session.put("user", updatedUser).toString())
+                    vault.clearPendingSync()
+                }
+            }
+            decision.pushProfile != null -> runCatching {
+                val updatedUser = JSONObject(request("/auth/v1/user",
+                    JSONObject().put("data", buildUnlockHintsMetadata(decision.pushProfile)),
+                    token, method = "PUT"))
+                if (updatedUser.optString("id") == owner) {
+                    storeSecret("session", session.put("user", updatedUser).toString())
+                    vault.clearPendingSync()
+                }
+            }
+            decision.applyRemote != null -> runCatching {
+                vault.saveProfile(decision.applyRemote, markPending = false)
             }
         }
         if (conflict) throw CloudException("Some entries changed on another device. Local changes are still queued.")

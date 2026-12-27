@@ -105,6 +105,31 @@ internal fun deriveStatementPasswords(
             addPair(first4?.uppercase(), ddmm)
             addPair(first4?.lowercase(), ddmm)
         }
+        "Federal Bank" -> {
+            addPair(first4?.uppercase(), ddmm)
+            addPair(first4?.lowercase(), ddmm)
+            addIf(ddmmyyyy)
+        }
+        "IndusInd" -> {
+            addPair(first4?.lowercase(), ddmm)
+            addPair(first4?.uppercase(), ddmm)
+            addPair(first4?.lowercase(), last4)
+        }
+        "Yes Bank" -> {
+            addPair(first4?.uppercase(), ddmm)
+            addPair(first4?.lowercase(), ddmm)
+            addIf(ddmmyyyy)
+        }
+        "HSBC" -> {
+            addPair(first4?.lowercase(), ddmm)
+            addPair(first4?.uppercase(), ddmm)
+            addPair(ddmm, last4)
+        }
+        "OneCard" -> {
+            addPair(first4?.lowercase(), ddmm)
+            addPair(first4?.uppercase(), ddmm)
+            addIf(ddmmyyyy)
+        }
         else -> {
             addPair(first4?.uppercase(), ddmm)
             addPair(first4?.lowercase(), ddmm)

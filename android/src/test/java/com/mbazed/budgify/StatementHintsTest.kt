@@ -261,4 +261,53 @@ class StatementHintsTest {
         w("\nendstream\nendobj\n6 0 obj\n<< /Filter /Standard /V 2 /R 3 /Length 128 /P $permissions /O <${hex(ownerBytes)}> /U <${hex(userBytes)}> >>\nendobj\ntrailer\n<< /Root 1 0 R /Encrypt 6 0 R /ID [<${hex(fileId)}> <${hex(fileId)}>] >>\n%%EOF\n")
         return out.toByteArray()
     }
+
+    @Test fun decideStatementMetadataSyncPreventsResurrectingClearedDetails() {
+        val remoteOld = UnlockHintsProfile(cardName = "Alex Kumar", dobDdMmYyyy = "15081995", cardLast4 = "4321")
+        val localNew = UnlockHintsProfile(cardName = "Alex K", dobDdMmYyyy = "15081995", cardLast4 = "9999")
+
+        // Pending CLEAR must push clear and NEVER resurrect remoteOld
+        val clearDecision = decideStatementMetadataSync(StatementSyncPending.CLEAR, local = null, remote = remoteOld)
+        assertTrue(clearDecision.pushClear)
+        assertNull(clearDecision.pushProfile)
+        assertNull(clearDecision.applyRemote)
+
+        // Pending UPSERT must push localNew and NEVER overwrite with remoteOld
+        val upsertDecision = decideStatementMetadataSync(StatementSyncPending.UPSERT, local = localNew, remote = remoteOld)
+        assertFalse(upsertDecision.pushClear)
+        assertEquals(localNew, upsertDecision.pushProfile)
+        assertNull(upsertDecision.applyRemote)
+
+        // Pending NONE with empty local pulls remoteOld for cross-device sync
+        val pullDecision = decideStatementMetadataSync(StatementSyncPending.NONE, local = null, remote = remoteOld)
+        assertFalse(pullDecision.pushClear)
+        assertNull(pullDecision.pushProfile)
+        assertEquals(remoteOld, pullDecision.applyRemote)
+
+        // Pending NONE with existing local leaves both untouched
+        val noopDecision = decideStatementMetadataSync(StatementSyncPending.NONE, local = localNew, remote = remoteOld)
+        assertFalse(noopDecision.pushClear)
+        assertNull(noopDecision.pushProfile)
+        assertNull(noopDecision.applyRemote)
+    }
+
+    @Test fun statementAttachmentFilterExcludesWeeklyAndNonBankStatements() {
+        assertTrue(GmailQueryBuilder.isLikelyStatementAttachment("Axis_CreditCard_Statement_Dec2026.pdf", "Axis"))
+        assertTrue(GmailQueryBuilder.isLikelyStatementAttachment("HDFC_eStmt_122026.pdf", "HDFC"))
+        assertFalse(GmailQueryBuilder.isLikelyStatementAttachment("Weekly-Statement_Dec2026.pdf", "HDFC"))
+        assertFalse(GmailQueryBuilder.isLikelyStatementAttachment("Weekly_Summary_Card.pdf", "ICICI"))
+        assertFalse(GmailQueryBuilder.isLikelyStatementAttachment("NSDL_CAS_Statement_2026.pdf", null))
+        assertFalse(GmailQueryBuilder.isLikelyStatementAttachment("CAMS_Consolidated_Account_Statement.pdf", null))
+        assertFalse(GmailQueryBuilder.isLikelyStatementAttachment("Demat_Holding_Statement.pdf", "Axis"))
+        assertFalse(GmailQueryBuilder.isLikelyStatementAttachment("Interest_Certificate_FY26.pdf", "SBI"))
+        assertFalse(GmailQueryBuilder.isLikelyStatementAttachment("Welcome_Letter_Card.pdf", "Kotak"))
+    }
+
+    @Test fun derivesPasswordsForAdditionalIndianIssuers() {
+        val profile = UnlockHintsProfile(cardName = "Rahul Sharma", dobDdMmYyyy = "15081995", cardLast4 = "4321")
+        assertTrue(deriveStatementPasswords("Federal Bank", profile).containsAll(listOf("RAHU1508", "rahu1508", "15081995")))
+        assertTrue(deriveStatementPasswords("IndusInd", profile).containsAll(listOf("rahu1508", "RAHU1508", "rahu4321")))
+        assertTrue(deriveStatementPasswords("HSBC", profile).containsAll(listOf("rahu1508", "15084321")))
+        assertTrue(deriveStatementPasswords("OneCard", profile).containsAll(listOf("rahu1508", "15081995")))
+    }
 }

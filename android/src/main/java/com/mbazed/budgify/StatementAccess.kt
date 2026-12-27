@@ -82,22 +82,47 @@ internal fun StatementAccessSheet(cloud: Cloud, onClose: () -> Unit) {
     val scheme = MaterialTheme.colorScheme
     LaunchedEffect(cloud) {
         val local = withContext(Dispatchers.IO) { runCatching { vault.readProfile() }.getOrNull() }
+        val pending = withContext(Dispatchers.IO) { vault.pendingSync }
         original = local ?: UnlockHintsProfile()
         draft = original
         loading = false
-        val remote = try {
-            cloud.syncUnlockHints()
-        } catch (cancel: CancellationException) {
-            throw cancel
-        } catch (_: Exception) {
-            problem = "Couldn’t check your account. Showing details saved on this device."
-            null
-        }
-        if (remote != null && remote != local && draft == original && !busy) {
-            original = remote
-            draft = remote
-            withContext(Dispatchers.IO) { runCatching { vault.saveProfile(remote) } }
-            configured = vault.configured
+        when (pending) {
+            StatementSyncPending.CLEAR -> {
+                try {
+                    cloud.syncUnlockHints(clear = true)
+                    withContext(Dispatchers.IO) { vault.clearPendingSync() }
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (_: Exception) {
+                    problem = "Cleared on this device. Your account will update automatically once back online."
+                }
+            }
+            StatementSyncPending.UPSERT -> {
+                try {
+                    cloud.syncUnlockHints(local ?: UnlockHintsProfile())
+                    withContext(Dispatchers.IO) { vault.clearPendingSync() }
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (_: Exception) {
+                    problem = "Saved on this device. Will sync with your account automatically once back online."
+                }
+            }
+            StatementSyncPending.NONE -> {
+                val remote = try {
+                    cloud.syncUnlockHints()
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (_: Exception) {
+                    problem = "Couldn’t check your account. Showing details saved on this device."
+                    null
+                }
+                if (remote != null && remote != local && draft == original && !busy) {
+                    original = remote
+                    draft = remote
+                    withContext(Dispatchers.IO) { runCatching { vault.saveProfile(remote, markPending = false) } }
+                    configured = vault.configured
+                }
+            }
         }
     }
 
@@ -133,19 +158,20 @@ internal fun StatementAccessSheet(cloud: Cloud, onClose: () -> Unit) {
         scope.launch {
             try {
                 withContext(Dispatchers.IO) {
-                    if (clear) vault.clear() else vault.saveProfile(updated)
+                    if (clear) vault.clear(markPending = true) else vault.saveProfile(updated, markPending = true)
                 }
                 configured = vault.configured
                 original = updated
                 draft = updated
                 try {
                     if (clear) cloud.syncUnlockHints(clear = true) else cloud.syncUnlockHints(updated)
+                    withContext(Dispatchers.IO) { vault.clearPendingSync() }
                 } catch (cancel: CancellationException) {
                     throw cancel
                 } catch (_: Exception) {
-                    problem = if (clear) "Cleared locally. Your account still needs updating. Retry Clear all when online."
-                        else "Saved locally. Tap Save details again when online to sync with your account."
-                    if (clear) configured = true
+                    LedgerJobs.scheduleSync(context)
+                    problem = if (clear) "Cleared on this device. Your account will update automatically once back online."
+                        else "Saved on this device. Will sync with your account automatically once back online."
                 }
             } catch (cancel: CancellationException) {
                 throw cancel
